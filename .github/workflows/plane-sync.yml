@@ -4,9 +4,12 @@ name: Send new issues to Plane
 # workflow of its own (see docs/plane-sync.md). It runs in the caller's context,
 # so `github.event.issue` and the repository variables are the caller's.
 #
-# What it does: for a newly opened issue it creates a work item in
-# Plane, stores the issue as its external_id/external_source, adds a link to the
-# issue and comments the Plane identifier (for example INTER-41) on the issue.
+# What it does:
+# - Opened issue: it creates a work item in Plane, stores the issue as its
+#   external_id/external_source, adds a link to the issue and comments the
+#   Plane identifier (for example INTER-41) on the issue.
+# - Closed, reopened or assigned issue: it moves the state of that work item
+#   (see the second job and docs/plane-sync.md).
 on:
   workflow_call:
     secrets:
@@ -18,7 +21,7 @@ permissions:
   issues: write
 
 jobs:
-  plane:
+  create:
     # Only newly opened issues (any other event would create duplicates). In a
     # private repository whoever can open an issue already belongs to the team;
     # in a public one only the team (owner, org members or collaborators).
@@ -119,3 +122,144 @@ jobs:
           plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
 
           gh issue comment "$ISSUE_NUMBER" --body "Plane work item: [${plane_key}](${plane_url})"
+
+  update-state:
+    # No author filter here: an issue that was not sent to Plane has no work
+    # item, and the job then does nothing.
+    if: >-
+      github.event_name == 'issues' &&
+      contains(fromJSON('["closed", "reopened", "assigned"]'), github.event.action)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One queue per issue so that a close and a reopen seconds apart are
+    # applied in order. GitHub keeps only the newest waiting run, so the last
+    # event always wins.
+    concurrency:
+      group: plane-state-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    # This job never calls GitHub: it needs no permission of the token.
+    permissions: {}
+    steps:
+      - name: Move the Plane work item to the state that matches the event
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          # Values that come from the event; they only travel through the
+          # environment, never inside the script itself.
+          ACTION: ${{ github.event.action }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          STATE_REASON: ${{ github.event.issue.state_reason }}
+          ASSIGNEE_LOGINS: ${{ join(github.event.issue.assignees.*.login, ',') }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # The work item of this issue, found by the external_id stored when it
+          # was created. Nothing is created here: an old issue linked by Plane's
+          # own integration has another external_id and would get a duplicate.
+          found=$(plane --get \
+            --data-urlencode "external_id=${external_id}" \
+            --data-urlencode "external_source=github" \
+            "${plane_project_url}/work-items/")
+          work_item=$(jq -c '(.results // .) | .[0] // empty' <<<"$found")
+          if [ -z "$work_item" ]; then
+            echo "::notice::No Plane work item has external_id ${external_id}: nothing is changed."
+            exit 0
+          fi
+          work_item_id=$(jq -r '.id' <<<"$work_item")
+          current_state_id=$(jq -r '.state | if type == "object" then .id else . end' <<<"$work_item")
+
+          states=$(plane "${plane_project_url}/states/")
+          current_group=$(jq -r --arg id "$current_state_id" '(.results // .) | map(select(.id == $id)) | .[0].group // empty' <<<"$states")
+
+          # Which group the event asks for, and why.
+          target_group=""
+          reason=""
+          case "$ACTION" in
+            closed)
+              case "$STATE_REASON" in
+                not_planned|duplicate)
+                  target_group="cancelled"
+                  reason="closed the issue as ${STATE_REASON//_/ }" ;;
+                *)
+                  target_group="completed"
+                  reason="closed the issue as completed" ;;
+              esac ;;
+            reopened)
+              target_group="unstarted"
+              reason="reopened the issue" ;;
+            assigned)
+              # Only a work item still in Backlog is moved by an assignment.
+              if [ "$current_group" = "backlog" ] && [ -n "$ASSIGNEE_LOGINS" ]; then
+                target_group="unstarted"
+                reason="assigned the issue"
+              fi ;;
+          esac
+
+          if [ -z "$target_group" ]; then
+            echo "Event '${ACTION}' does not change the state of ${external_id} (it is in group '${current_group}')."
+            exit 0
+          fi
+
+          # Several states can share a group: the default one, then the first.
+          target=$(jq -c --arg group "$target_group" '
+            (.results // .) | map(select(.group == $group))
+            | sort_by([(.default // false | not), (.sequence // 0)]) | .[0] // empty' <<<"$states")
+          if [ -z "$target" ]; then
+            echo "::error::The Plane project has no state in the group '${target_group}'."
+            exit 1
+          fi
+          target_id=$(jq -r '.id' <<<"$target")
+          target_name=$(jq -r '.name' <<<"$target")
+
+          if [ "$target_id" = "$current_state_id" ]; then
+            echo "${external_id} is already in '${target_name}'."
+            exit 0
+          fi
+
+          plane --request PATCH \
+            --data "$(jq -n --arg state "$target_id" '{state: $state}')" \
+            "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+          echo "Moved ${external_id} to '${target_name}' (group ${target_group})."
+
+          comment_payload=$(jq -n \
+            --arg actor "$ACTOR" --arg reason "$reason" --arg state "$target_name" \
+            --arg external_id "${external_id}/state/${RUN_ID}" \
+            '{
+              comment_html: ("<p>State changed to <b>" + ($state | @html) + "</b> because <b>" + ($actor | @html) + "</b> " + ($reason | @html) + " on GitHub.</p>"),
+              access: "INTERNAL",
+              external_source: "github",
+              external_id: $external_id
+            }')
+          plane --request POST --data "$comment_payload" \
+            "${plane_project_url}/work-items/${work_item_id}/comments/" > /dev/null
