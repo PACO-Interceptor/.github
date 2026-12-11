@@ -8,26 +8,29 @@ seconds of Actions time per issue and needs no machine to be switched on.
 
 When a team member (owner, organization member or collaborator) opens an issue:
 
-1. A work item is created in the Plane project, with the issue title and text,
+1. The Plane project is read to get its identifier (for example `INTER`).
+2. A work item is created in it, with the issue title and text,
    `external_source = github` and `external_id = <owner>/<repo>#<number>`.
-2. A link to the issue is added to the work item.
-3. The Plane identifier (for example `INTER-41`) is commented on the issue.
+3. A link to the issue is added to the work item.
+4. The Plane identifier (for example `INTER-41`) is commented on the issue.
 
 Closing issues, state changes and Plane to GitHub sync are not done yet.
 
-## Set up (once per organization)
-
-- Organization secret `PLANE_API_KEY`: a Plane workspace access token
-  (Plane: Workspace settings, Access tokens), shared with the repositories that
-  use the workflow. Never write it in a file.
-- Organization variables `PLANE_WORKSPACE_SLUG` and `PLANE_PROJECT_ID`.
-  A repository can define a variable with the same name to use another project.
-- If GitHub does not let private repositories read organization secrets on this
-  plan, create `PLANE_API_KEY` in each repository instead.
-
 ## Set up (each repository)
 
-Add `.github/workflows/plane-sync.yml`:
+The organization is on GitHub Free and its repositories are private. On that
+plan, private repositories cannot read organization-level secrets or variables
+(GitHub's documentation says so), so the three values below are created **in
+each repository** (Settings, Secrets and variables, Actions):
+
+- Secret `PLANE_API_KEY`: a Plane workspace access token (Plane: Workspace
+  settings, Access tokens). Never write it in a file or a message.
+- Variables `PLANE_WORKSPACE_SLUG` and `PLANE_PROJECT_ID`.
+
+If the organization moves to a plan that allows organization-level secrets,
+they can be created once there and shared with the repositories instead.
+
+Then add `.github/workflows/plane-sync.yml` to the repository:
 
 ```yaml
 name: Send new issues to Plane
@@ -42,15 +45,27 @@ jobs:
     secrets: inherit
 ```
 
-Private repositories can call it only if this repository allows it:
-Settings, Actions, General, Access, "Accessible from repositories in the
-organization".
+This repository is public, so the organization's Actions settings must allow
+using reusable workflows from public repositories. If a run fails because the
+workflow cannot be found or is not allowed, check that setting first.
+
+## If a step fails
+
+The steps run in order and stop at the first error, with Plane's reason in the
+log. If the work item was created and a later step failed, the log already says
+which one (`Created INTER-41 (id ...)`): finish it by hand in Plane or delete it.
+Do not re-run the workflow for that issue, because a repeated `external_id` may
+create a duplicate: Plane's behaviour for it is not documented.
 
 ## Limits and known gaps
 
-- Plane's API allows 60 requests per minute per key; each issue uses four.
-- Re-running the workflow for an issue that already has a work item may create
-  a duplicate or fail: Plane's behaviour for a repeated `external_id` is not
-  documented.
+- Plane's API allows 60 requests per minute per key; each issue uses three.
+- The description of the work item is the issue text inside a `<pre>` block, so
+  Markdown is shown as plain text.
+- The filter uses GitHub's author association. A member whose membership of the
+  organization is private may appear as a contributor and be skipped; this has
+  not been checked.
 - The link to the Plane page in the issue comment follows Plane's
   `app.plane.so/<workspace>/browse/<ID>/` format; check it after the first run.
+- Whether the workflow reads the caller's repository variables has not been
+  verified; the first run in a test repository settles it.

@@ -19,8 +19,11 @@ permissions:
 
 jobs:
   plane:
-    # Only issues opened by the team (owner, org members or collaborators).
-    if: contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)
+    # Only newly opened issues (any other event would create duplicates) and
+    # only by the team (owner, org members or collaborators).
+    if: >-
+      github.event_name == 'issues' && github.event.action == 'opened' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -53,11 +56,31 @@ jobs:
           # project and their issue numbers collide.
           external_id="${GH_REPO}#${ISSUE_NUMBER}"
 
+          # Prints the response body on success. On an HTTP error it prints
+          # Plane's reason to stderr (a command substitution would swallow it)
+          # and fails, which stops the script because of `set -e`.
           plane() {
-            curl --silent --show-error --fail-with-body --max-time 30 \
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
               --header "X-API-Key: ${PLANE_API_KEY}" \
-              --header "Content-Type: application/json" "$@"
+              --header "Content-Type: application/json" "$@")
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file")" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
           }
+
+          # Read first, so a wrong project id fails before anything is created.
+          project_identifier=$(plane "${plane_project_url}/" | jq -r '.identifier // empty')
+          if [ -z "$project_identifier" ]; then
+            echo "::error::Plane did not return the project identifier."
+            exit 1
+          fi
 
           work_item_payload=$(jq -n \
             --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
@@ -71,15 +94,20 @@ jobs:
             }')
 
           work_item=$(plane --request POST --data "$work_item_payload" "${plane_project_url}/work-items/")
-          work_item_id=$(jq -r '.id' <<<"$work_item")
-          sequence_id=$(jq -r '.sequence_id' <<<"$work_item")
+          work_item_id=$(jq -r '.id // empty' <<<"$work_item")
+          sequence_id=$(jq -r '.sequence_id // empty' <<<"$work_item")
+          if [ -z "$work_item_id" ] || [ -z "$sequence_id" ]; then
+            echo "::error::Plane's answer has no id or sequence_id; check Plane for a half-created work item of ${external_id}."
+            exit 1
+          fi
+          plane_key="${project_identifier}-${sequence_id}"
+          # Logged right away: if a later step fails, this is the work item
+          # that was left behind.
+          echo "Created ${plane_key} (id ${work_item_id}) for ${external_id}"
 
           link_payload=$(jq -n --arg url "$ISSUE_URL" --arg title "GitHub ${external_id}" '{url: $url, title: $title}')
           plane --request POST --data "$link_payload" "${plane_project_url}/work-items/${work_item_id}/links/" > /dev/null
 
-          project_identifier=$(plane "https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/" | jq -r '.identifier')
-          plane_key="${project_identifier}-${sequence_id}"
           plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
 
           gh issue comment "$ISSUE_NUMBER" --body "Plane work item: [${plane_key}](${plane_url})"
-          echo "Created ${plane_key} for ${external_id}"
