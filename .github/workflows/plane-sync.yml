@@ -1,0 +1,85 @@
+name: Send new issues to Plane
+
+# Reusable workflow: each repo of the organization calls it from a small
+# workflow of its own (see docs/plane-sync.md). It runs in the caller's context,
+# so `github.event.issue` and the organization variables are the caller's.
+#
+# What it does: for an issue opened by a team member it creates a work item in
+# Plane, stores the issue as its external_id/external_source, adds a link to the
+# issue and comments the Plane identifier (for example INTER-41) on the issue.
+on:
+  workflow_call:
+    secrets:
+      PLANE_API_KEY:
+        description: Plane workspace access token (organization secret).
+        required: true
+
+permissions:
+  issues: write
+
+jobs:
+  plane:
+    # Only issues opened by the team (owner, org members or collaborators).
+    if: contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create the Plane work item and link it with the issue
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Issue text is untrusted: it only travels through environment
+          # variables and jq --arg, never inside the shell script itself.
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+        run: |
+          set -euo pipefail
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          # The repository goes in the id because two repos share one Plane
+          # project and their issue numbers collide.
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+
+          plane() {
+            curl --silent --show-error --fail-with-body --max-time 30 \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@"
+          }
+
+          work_item_payload=$(jq -n \
+            --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
+            --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" \
+            --arg external_id "$external_id" \
+            '{
+              name: $title[0:255],
+              description_html: ("<p>Opened by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ($body | @html) + "</pre>"),
+              external_source: "github",
+              external_id: $external_id
+            }')
+
+          work_item=$(plane --request POST --data "$work_item_payload" "${plane_project_url}/work-items/")
+          work_item_id=$(jq -r '.id' <<<"$work_item")
+          sequence_id=$(jq -r '.sequence_id' <<<"$work_item")
+
+          link_payload=$(jq -n --arg url "$ISSUE_URL" --arg title "GitHub ${external_id}" '{url: $url, title: $title}')
+          plane --request POST --data "$link_payload" "${plane_project_url}/work-items/${work_item_id}/links/" > /dev/null
+
+          project_identifier=$(plane "https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}/" | jq -r '.identifier')
+          plane_key="${project_identifier}-${sequence_id}"
+          plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
+
+          gh issue comment "$ISSUE_NUMBER" --body "Plane work item: [${plane_key}](${plane_url})"
+          echo "Created ${plane_key} for ${external_id}"
