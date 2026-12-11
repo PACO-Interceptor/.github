@@ -16,6 +16,9 @@ on:
 
 permissions:
   issues: read
+  # Reading a pull request through the issues endpoint needs this one too;
+  # without it GitHub answers 403 when the number is a pull request.
+  pull-requests: read
 
 jobs:
   issue-reference:

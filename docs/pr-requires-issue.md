@@ -48,12 +48,15 @@ on:
     types: [opened, edited, reopened, synchronize]
 permissions:
   issues: read
+  pull-requests: read
 jobs:
   issue-reference:
     uses: PACO-Interceptor/.github/.github/workflows/pr-requires-issue.yml@main
 ```
 
-The organization's Actions settings must allow reusable workflows from public
+Both permissions are needed: with `issues: read` alone GitHub answers 403 when
+the number in the description is a pull request. The organization's Actions
+settings must allow reusable workflows from public
 repositories (the default policy does). It needs no secret. In a private
 repository, pull requests from forks run only if the organization allows
 workflows from forks; otherwise the check does not appear.
