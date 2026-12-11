@@ -62,9 +62,12 @@ create a duplicate: Plane's behaviour for it is not documented.
 - Plane's API allows 60 requests per minute per key; each issue uses three.
 - The description of the work item is the issue text inside a `<pre>` block, so
   Markdown is shown as plain text.
-- The filter uses GitHub's author association. A member whose membership of the
-  organization is private may appear as a contributor and be skipped; this has
-  not been checked.
+- In a private repository every issue is sent, because only people with access
+  can open one. In a public repository the filter uses GitHub's author
+  association (owner, member or collaborator), and a member whose membership of
+  the organization is private reaches the workflow as a contributor and is
+  skipped: make the membership public if that matters. The first test in a
+  private repository was skipped by the previous filter for this reason.
 - The link to the Plane page in the issue comment follows Plane's
   `app.plane.so/<workspace>/browse/<ID>/` format; check it after the first run.
 - Whether the workflow reads the caller's repository variables has not been

@@ -19,11 +19,15 @@ permissions:
 
 jobs:
   plane:
-    # Only newly opened issues (any other event would create duplicates) and
-    # only by the team (owner, org members or collaborators).
+    # Only newly opened issues (any other event would create duplicates). In a
+    # private repository whoever can open an issue already belongs to the team;
+    # in a public one only the team (owner, org members or collaborators).
+    # The association alone is not enough: a member whose membership of the
+    # organization is private reaches the workflow as a contributor.
     if: >-
       github.event_name == 'issues' && github.event.action == 'opened' &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)
+      (github.event.repository.private ||
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
