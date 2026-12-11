@@ -1,4 +1,4 @@
-name: Send new issues to Plane
+name: Sync issues with Plane
 
 # Reusable workflow: each repo of the organization calls it from a small
 # workflow of its own (see docs/plane-sync.md). It runs in the caller's context,
@@ -167,7 +167,8 @@ jobs:
           plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
           external_id="${GH_REPO}#${ISSUE_NUMBER}"
 
-          # Same function as in the first job (a job cannot share a script).
+          # Same function as in the first job (a job cannot share a script), plus
+          # ALLOW_NOT_FOUND=1: a 404 then returns an empty object instead of failing.
           plane() {
             local body_file http_status
             body_file=$(mktemp)
@@ -175,6 +176,11 @@ jobs:
               --output "$body_file" --write-out '%{http_code}' \
               --header "X-API-Key: ${PLANE_API_KEY}" \
               --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "$http_status" = "404" ] && [ "${ALLOW_NOT_FOUND:-}" = "1" ]; then
+              echo '{}'
+              rm -f "$body_file"
+              return 0
+            fi
             if [ "${http_status:0:1}" != "2" ]; then
               echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
               rm -f "$body_file"
@@ -184,14 +190,24 @@ jobs:
             rm -f "$body_file"
           }
 
+          # A wrong workspace slug or project id also answers 404, so the project
+          # is read first: after that, a 404 on the lookup means "no work item".
+          plane "${plane_project_url}/" > /dev/null
+
           # The work item of this issue, found by the external_id stored when it
           # was created. Nothing is created here: an old issue linked by Plane's
           # own integration has another external_id and would get a duplicate.
-          found=$(plane --get \
+          # With both filters Plane answers a single object (or 404), not a
+          # list; a list is accepted too in case that changes.
+          found=$(ALLOW_NOT_FOUND=1 plane --get \
             --data-urlencode "external_id=${external_id}" \
             --data-urlencode "external_source=github" \
             "${plane_project_url}/work-items/")
-          work_item=$(jq -c '(.results // .) | .[0] // empty' <<<"$found")
+          work_item=$(jq -c '
+            (if type == "array" then .[0]
+             elif has("results") then .results[0]
+             else . end)
+            | select(type == "object" and .id != null)' <<<"$found")
           if [ -z "$work_item" ]; then
             echo "::notice::No Plane work item has external_id ${external_id}: nothing is changed."
             exit 0

@@ -47,7 +47,9 @@ own integration with another `external_id`: they have to be linked once by hand
 or with a script, otherwise a work item created here would duplicate them.
 
 Each issue has its own queue, so a close and a reopen seconds apart are applied
-in order; GitHub keeps only the newest waiting run, so the last event wins.
+in order. GitHub keeps only the newest waiting run and cancels older waiting
+ones, so of several events within seconds the last one wins, even if it changes
+nothing: a close followed at once by an assignment can lose the close.
 
 Comments, edits, labels, pull requests and Plane to GitHub sync are not done yet.
 
@@ -95,7 +97,13 @@ create a duplicate: Plane's behaviour for it is not documented.
 ## Limits and known gaps
 
 - Plane's API allows 60 requests per minute per key; a new issue uses three and
-  a state change four (find the work item, read the states, change, comment).
+  a state change five (read the project, find the work item, read the states,
+  change, comment).
+- An issue opened already assigned fires `opened` and `assigned` almost at once:
+  the state job may run before the work item exists, finds nothing and leaves it
+  in Backlog.
+- If the state changes but the comment fails, a re-run finds the work item
+  already in the target state and does not comment again.
 - The description of the work item is the issue text inside a `<pre>` block, so
   Markdown is shown as plain text.
 - The state job has no author filter, because it only touches work items that
