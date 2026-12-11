@@ -68,7 +68,8 @@ create a duplicate: Plane's behaviour for it is not documented.
   the organization is private reaches the workflow as a contributor and is
   skipped: make the membership public if that matters. The first test in a
   private repository was skipped by the previous filter for this reason.
-- The link to the Plane page in the issue comment follows Plane's
-  `app.plane.so/<workspace>/browse/<ID>/` format; check it after the first run.
-- Whether the workflow reads the caller's repository variables has not been
-  verified; the first run in a test repository settles it.
+- Checked on 2026-12-11 in a private test repository with a temporary private
+  Plane project on the free plan: the workflow read the caller's repository
+  variables and secret, created `PRUEBAS-1`, linked it to the issue and left a
+  comment whose link, `app.plane.so/<workspace>/browse/<ID>/`, opens the work
+  item. The first attempt was skipped by the old author filter (see above).
