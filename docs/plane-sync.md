@@ -6,7 +6,8 @@ seconds of Actions time per issue and needs no machine to be switched on.
 
 ## What it does
 
-When a team member (owner, organization member or collaborator) opens an issue:
+When an issue is opened (in a public repository, only by an owner, organization
+member or collaborator; see the limits below):
 
 1. The Plane project is read to get its identifier (for example `INTER`).
 2. A work item is created in it, with the issue title and text,
@@ -63,13 +64,15 @@ create a duplicate: Plane's behaviour for it is not documented.
 - The description of the work item is the issue text inside a `<pre>` block, so
   Markdown is shown as plain text.
 - In a private repository every issue is sent, because only people with access
-  can open one. In a public repository the filter uses GitHub's author
-  association (owner, member or collaborator), and a member whose membership of
-  the organization is private reaches the workflow as a contributor and is
-  skipped: make the membership public if that matters. The first test in a
-  private repository was skipped by the previous filter for this reason.
+  can open one; that includes issues opened by a GitHub App or a bot that has
+  access. In a public repository the filter uses GitHub's author association
+  (owner, member or collaborator). A member whose membership of the
+  organization is private is not reported as a member: the exact value was not
+  recorded, only that it was none of those three. In a public repository such
+  a member is skipped; make the membership public if that matters.
 - Checked on 2026-12-11 in a private test repository with a temporary private
   Plane project on the free plan: the workflow read the caller's repository
   variables and secret, created `PRUEBAS-1`, linked it to the issue and left a
   comment whose link, `app.plane.so/<workspace>/browse/<ID>/`, opens the work
-  item. The first attempt was skipped by the old author filter (see above).
+  item. The first attempt, with a private-membership author, was skipped by the
+  previous filter, which only accepted the three associations.

@@ -4,7 +4,7 @@ name: Send new issues to Plane
 # workflow of its own (see docs/plane-sync.md). It runs in the caller's context,
 # so `github.event.issue` and the repository variables are the caller's.
 #
-# What it does: for an issue opened by a team member it creates a work item in
+# What it does: for a newly opened issue it creates a work item in
 # Plane, stores the issue as its external_id/external_source, adds a link to the
 # issue and comments the Plane identifier (for example INTER-41) on the issue.
 on:
@@ -23,7 +23,7 @@ jobs:
     # private repository whoever can open an issue already belongs to the team;
     # in a public one only the team (owner, org members or collaborators).
     # The association alone is not enough: a member whose membership of the
-    # organization is private reaches the workflow as a contributor.
+    # organization is private is not reported as a member (see docs/plane-sync.md).
     if: >-
       github.event_name == 'issues' && github.event.action == 'opened' &&
       (github.event.repository.private ||
