@@ -1,0 +1,65 @@
+name: Require an issue on every pull request
+
+# Reusable workflow: each repo of the organization calls it from a small
+# workflow of its own (see docs/pr-requires-issue.md). It runs in the caller's
+# context, so `github.event.pull_request` and `github.repository` are the
+# caller's.
+#
+# The check is red when the description of the pull request has no reference to
+# an issue: "Closes", "Fixes", "Resolves" (GitHub closes the issue when the pull
+# request is merged) or "Refs" (it only links), followed by #<number>. It does
+# not block the merge: that needs branch protection, which private repositories
+# do not have on GitHub Free.
+on:
+  workflow_call:
+
+permissions:
+  issues: read
+
+jobs:
+  issue-reference:
+    # Bots (Dependabot, for example) do not write a description.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Look for a reference to an issue in the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # The description is untrusted text: it only travels through the
+          # environment, never inside the script itself.
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+
+          # HTML comments are removed first: the pull request template has
+          # comments that explain where to write the reference.
+          description=$(printf '%s' "$PR_BODY" | perl -0pe 's/<!--.*?-->//gs')
+
+          references=$(printf '%s' "$description" \
+            | grep -o -i -E '\b(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?):? +([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+' \
+            | grep -o -E '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+$' || true)
+
+          for reference in $references; do
+            # An issue of another repository is accepted without checking it.
+            case "$reference" in
+              */*) echo "Found ${reference}"; exit 0 ;;
+            esac
+            number="${reference#\#}"
+            # The pull request itself and other pull requests are not issues.
+            [ "$number" = "$PR_NUMBER" ] && continue
+            kind=$(gh api "repos/${GH_REPO}/issues/${number}" \
+              --jq 'if .pull_request then "pull request" else "issue" end' 2>/dev/null || echo "missing")
+            if [ "$kind" = "issue" ]; then
+              echo "Found issue #${number}"
+              exit 0
+            fi
+            echo "#${number} is not an issue of this repository (${kind}); ignored."
+          done
+
+          echo "::error::This pull request has no reference to an issue. Add a line such as 'Closes #12' (GitHub closes the issue on merge) or 'Refs #12' (it only links) to the description. Create the issue first if there is none."
+          exit 1
