@@ -7,7 +7,8 @@ name: Require an issue on every pull request
 #
 # The check is red when the description of the pull request has no reference to
 # an issue: "Closes", "Fixes", "Resolves" (GitHub closes the issue when the pull
-# request is merged) or "Refs" (it only links), followed by #<number>. It does
+# request is merged into the default branch) or "Refs" (it only mentions the
+# pull request in the issue), followed by #<number>. It does
 # not block the merge: that needs branch protection, which private repositories
 # do not have on GitHub Free.
 on:
@@ -18,7 +19,7 @@ permissions:
 
 jobs:
   issue-reference:
-    # Bots (Dependabot, for example) do not write a description.
+    # Bots (Dependabot, for example) do not link issues.
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.user.type != 'Bot'
@@ -52,8 +53,20 @@ jobs:
             number="${reference#\#}"
             # The pull request itself and other pull requests are not issues.
             [ "$number" = "$PR_NUMBER" ] && continue
-            kind=$(gh api "repos/${GH_REPO}/issues/${number}" \
-              --jq 'if .pull_request then "pull request" else "issue" end' 2>/dev/null || echo "missing")
+            # Only a 404 means "no such issue"; any other failure (permissions,
+            # rate limit, network) must not look like a missing reference.
+            if kind=$(gh api "repos/${GH_REPO}/issues/${number}" \
+              --jq 'if .pull_request then "pull request" else "issue" end' 2>&1); then
+              :
+            else
+              case "$kind" in
+                *"HTTP 404"*) kind="missing" ;;
+                *)
+                  echo "::error::The GitHub API failed while checking #${number}: $(printf '%s' "$kind" | head -c 300 | sed 's/::/: :/g')"
+                  exit 1
+                  ;;
+              esac
+            fi
             if [ "$kind" = "issue" ]; then
               echo "Found issue #${number}"
               exit 0
@@ -61,5 +74,5 @@ jobs:
             echo "#${number} is not an issue of this repository (${kind}); ignored."
           done
 
-          echo "::error::This pull request has no reference to an issue. Add a line such as 'Closes #12' (GitHub closes the issue on merge) or 'Refs #12' (it only links) to the description. Create the issue first if there is none."
+          echo "::error::This pull request has no reference to an issue. Add a line such as 'Closes #12' (GitHub closes the issue when it is merged into the default branch) or 'Refs #12' (it only mentions the pull request in the issue) to the description. Create the issue first if there is none."
           exit 1
