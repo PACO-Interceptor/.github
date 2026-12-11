@@ -98,12 +98,13 @@ create a duplicate: Plane's behaviour for it is not documented.
 
 ## Limits and known gaps
 
-- Plane's API allows 60 requests per minute per key; a new issue uses three and
-  a state change five (read the project, find the work item, read the states,
+- Plane's API allows 60 requests per minute per key; a new issue uses three (four if it is opened
+  already assigned, because the states are read too) and a state change five (read the project, find the work item, read the states,
   change, comment).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
-  the state job finds no work item and does nothing, which is why the creation
-  job puts it in To do itself.
+  the state job may run before the work item exists and then finds nothing;
+  if it finds it, it is already in To do and nothing changes. Either way the
+  creation job puts it in To do itself.
 - If the state changes but the comment fails, a re-run finds the work item
   already in the target state and does not comment again.
 - The description of the work item is the issue text inside a `<pre>` block, so
