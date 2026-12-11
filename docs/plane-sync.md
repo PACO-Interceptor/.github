@@ -12,7 +12,9 @@ member or collaborator; see the limits below):
 
 1. The Plane project is read to get its identifier (for example `INTER`).
 2. A work item is created in it, with the issue title and text,
-   `external_source = github` and `external_id = <owner>/<repo>#<number>`.
+   `external_source = github` and `external_id = <owner>/<repo>#<number>`. If
+   the issue is opened already assigned, it is created in To do (the state an
+   assignment gives) instead of Backlog.
 3. A link to the issue is added to the work item.
 4. The Plane identifier (for example `INTER-41`) is commented on the issue.
 
@@ -100,8 +102,8 @@ create a duplicate: Plane's behaviour for it is not documented.
   a state change five (read the project, find the work item, read the states,
   change, comment).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
-  the state job may run before the work item exists, finds nothing and leaves it
-  in Backlog.
+  the state job finds no work item and does nothing, which is why the creation
+  job puts it in To do itself.
 - If the state changes but the comment fails, a re-run finds the work item
   already in the target state and does not comment again.
 - The description of the work item is the issue text inside a `<pre>` block, so

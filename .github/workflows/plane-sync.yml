@@ -48,6 +48,7 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body }}
           ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
           ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_ASSIGNEE_LOGINS: ${{ join(github.event.issue.assignees.*.login, ',') }}
         run: |
           set -euo pipefail
 
@@ -93,16 +94,30 @@ jobs:
             exit 1
           fi
 
+          # An issue opened already assigned fires `assigned` at the same time and
+          # that run would not find the work item yet, so the work item is
+          # created directly in the state an assignment gives (see update-state).
+          initial_state_id=""
+          if [ -n "$ISSUE_ASSIGNEE_LOGINS" ]; then
+            states=$(plane "${plane_project_url}/states/")
+            initial_state_id=$(jq -r '
+              (.results // .) | map(select(.group == "unstarted"))
+              | sort_by([(.default // false | not), (.sequence // 0)]) | .[0].id // empty' <<<"$states")
+            if [ -z "$initial_state_id" ]; then
+              echo "::notice::The Plane project has no state in the group 'unstarted': the work item is created in its default state."
+            fi
+          fi
+
           work_item_payload=$(jq -n \
             --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
             --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" \
-            --arg external_id "$external_id" \
+            --arg external_id "$external_id" --arg state "$initial_state_id" \
             '{
               name: $title[0:255],
               description_html: ("<p>Opened by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ($body | @html) + "</pre>"),
               external_source: "github",
               external_id: $external_id
-            }')
+            } + (if $state != "" then {state: $state} else {} end)')
 
           work_item=$(plane --request POST --data "$work_item_payload" "${plane_project_url}/work-items/")
           work_item_id=$(jq -r '.id // empty' <<<"$work_item")
