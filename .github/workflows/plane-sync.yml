@@ -2,7 +2,7 @@ name: Send new issues to Plane
 
 # Reusable workflow: each repo of the organization calls it from a small
 # workflow of its own (see docs/plane-sync.md). It runs in the caller's context,
-# so `github.event.issue` and the organization variables are the caller's.
+# so `github.event.issue` and the repository variables are the caller's.
 #
 # What it does: for an issue opened by a team member it creates a work item in
 # Plane, stores the issue as its external_id/external_source, adds a link to the
@@ -11,7 +11,7 @@ on:
   workflow_call:
     secrets:
       PLANE_API_KEY:
-        description: Plane workspace access token (organization secret).
+        description: Plane workspace access token (repository secret; see docs/plane-sync.md).
         required: true
 
 permissions:
@@ -62,12 +62,16 @@ jobs:
           plane() {
             local body_file http_status
             body_file=$(mktemp)
+            # A network failure or timeout leaves status 000 and goes through
+            # the same error path instead of stopping the script silently.
             http_status=$(curl --silent --show-error --max-time 30 \
               --output "$body_file" --write-out '%{http_code}' \
               --header "X-API-Key: ${PLANE_API_KEY}" \
-              --header "Content-Type: application/json" "$@")
+              --header "Content-Type: application/json" "$@") || http_status=000
             if [ "${http_status:0:1}" != "2" ]; then
-              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file")" >&2
+              # `::` is removed from Plane's text so it cannot inject a
+              # workflow command into the log.
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
               rm -f "$body_file"
               return 1
             fi
