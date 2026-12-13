@@ -1,8 +1,8 @@
 # Plane sync
 
 Plane's own GitHub integration is a paid feature, so GitHub issues are sent to
-Plane, and their title, text, state, assignees, labels and comments are kept in
-step, by a reusable workflow that calls
+Plane, and their title, text, state, assignees, labels, priority, dates and comments
+are kept in step, by a reusable workflow that calls
 Plane's REST API. It costs a few seconds of Actions time per event and needs no
 machine to be switched on.
 
@@ -45,6 +45,14 @@ Labels are matched by name, in any case; a label the Plane project lacks is
 created with its GitHub colour. The label `plane` is ignored. Renaming or
 recolouring a label is not copied. Creating labels needs the `Admin` role in the
 Plane project for the account that owns the API key.
+
+### Priority and dates
+
+The organization's issue fields `Priority`, `Start date` and `Target date` go to
+the priority, start date and due date of the work item. Only the field that
+changed is written (a date goes with the other one, if the issue has it), and
+clearing it on GitHub clears it in Plane. The `Effort` field and any other are
+not copied. The caller must listen to `field_added` and `field_removed`.
 
 ### Assignees
 
@@ -119,7 +127,7 @@ Then add `.github/workflows/plane-sync.yml` to the repository:
 name: Sync issues with Plane
 on:
   issues:
-    types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled]
+    types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, field_added, field_removed]
   issue_comment:
     types: [created, edited, deleted]
 permissions:
@@ -148,10 +156,10 @@ create a duplicate: Plane's behaviour for it is not documented.
   assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
   change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
   jobs, so it can use nine. A new issue with labels uses one request
-  per label to look it up (one more if it has to be created) and one to set them
-  all; a label change uses three to five (project, work item, label look-up,
+  per label to look it up (one more if it has to be created); a label change uses three to five (project, work item, label look-up,
   creation if missing, change). Every further page of 100 labels adds one request
-  per look-up, up to 10 pages. An edit uses three (project, work item, change) and a comment three or four (project,
+  per look-up, up to 10 pages. A field change uses three (project, work item, change), and a new issue with
+  labels or fields one more to set them. An edit uses three (project, work item, change) and a comment three or four (project,
   work item, list of comments and, if something changes, the change; one more
   for every further page of 100 comments, up to 10 pages).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
