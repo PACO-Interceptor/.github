@@ -10,6 +10,8 @@ name: Sync issues with Plane
 #   Plane identifier (for example INTER-41) on the issue.
 # - Closed, reopened or assigned issue: it moves the state of that work item
 #   (see the second job and docs/plane-sync.md).
+# - Assigned or unassigned issue: it adds or removes that person in the work item
+#   (see the third job).
 on:
   workflow_call:
     secrets:
@@ -33,6 +35,10 @@ jobs:
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: plane-assignees-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
     steps:
       - name: Create the Plane work item and link it with the issue
         env:
@@ -108,16 +114,35 @@ jobs:
             fi
           fi
 
+          # Plane accounts are matched by their display name, which must be the
+          # GitHub login. Only project members can be assigned.
+          assignee_ids='[]'
+          if [ -n "$ISSUE_ASSIGNEE_LOGINS" ]; then
+            members=$(plane "${plane_project_url}/project-members/")
+            for login in ${ISSUE_ASSIGNEE_LOGINS//,/ }; do
+              member_id=$(jq -r --arg login "$login" '
+                [.. | objects | select((.display_name // "") | ascii_downcase == ($login | ascii_downcase))]
+                | .[0].id // empty' <<<"$members")
+              if [ -z "$member_id" ]; then
+                echo "::warning::No member of the Plane project has the display name '${login}': not assigned in Plane."
+                continue
+              fi
+              assignee_ids=$(jq -c --arg id "$member_id" '. + [$id]' <<<"$assignee_ids")
+            done
+          fi
+
           work_item_payload=$(jq -n \
             --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
             --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" \
             --arg external_id "$external_id" --arg state "$initial_state_id" \
+            --argjson assignees "$assignee_ids" \
             '{
               name: $title[0:255],
               description_html: ("<p>Opened by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ($body | @html) + "</pre>"),
               external_source: "github",
               external_id: $external_id
-            } + (if $state != "" then {state: $state} else {} end)')
+            } + (if $state != "" then {state: $state} else {} end)
+              + (if ($assignees | length) > 0 then {assignees: $assignees} else {} end)')
 
           work_item=$(plane --request POST --data "$work_item_payload" "${plane_project_url}/work-items/")
           work_item_id=$(jq -r '.id // empty' <<<"$work_item")
@@ -294,3 +319,116 @@ jobs:
             }')
           plane --request POST --data "$comment_payload" \
             "${plane_project_url}/work-items/${work_item_id}/comments/" > /dev/null
+
+  update-assignees:
+    if: >-
+      github.event_name == 'issues' &&
+      contains(fromJSON('["assigned", "unassigned"]'), github.event.action)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Every run waits its turn and none is replaced: each one carries a
+    # different person, and two of them must not rewrite the list at once.
+    concurrency:
+      group: plane-assignees-${{ github.repository }}-${{ github.event.issue.number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: read
+    steps:
+      - name: Add or remove that person in the Plane work item
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          CHANGED_LOGIN: ${{ github.event.assignee.login }}
+        run: |
+          set -euo pipefail
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+
+          # Same function as in the state job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "$http_status" = "404" ] && [ "${ALLOW_NOT_FOUND:-}" = "1" ]; then
+              echo '{}'
+              rm -f "$body_file"
+              return 0
+            fi
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          plane "${plane_project_url}/" > /dev/null
+
+          found=$(ALLOW_NOT_FOUND=1 plane --get \
+            --data-urlencode "external_id=${external_id}" \
+            --data-urlencode "external_source=github" \
+            "${plane_project_url}/work-items/")
+          work_item=$(jq -c '
+            (if type == "array" then .[0]
+             elif has("results") then .results[0]
+             else . end)
+            | select(type == "object" and .id != null)' <<<"$found")
+          if [ -z "$work_item" ]; then
+            echo "::notice::No Plane work item has external_id ${external_id}: nothing is changed."
+            exit 0
+          fi
+          work_item_id=$(jq -r '.id' <<<"$work_item")
+
+          members=$(plane "${plane_project_url}/project-members/")
+          member_id=$(jq -r --arg login "$CHANGED_LOGIN" '
+            [.. | objects | select((.display_name // "") | ascii_downcase == ($login | ascii_downcase))]
+            | .[0].id // empty' <<<"$members")
+          if [ -z "$member_id" ]; then
+            echo "::warning::No member of the Plane project has the display name '${CHANGED_LOGIN}': its assignees are not changed."
+            exit 0
+          fi
+
+          # The list is replaced as a whole, so without the current one the
+          # people added by hand in Plane would be lost: stop instead.
+          if ! jq -e '.assignees | type == "array"' <<<"$work_item" > /dev/null; then
+            echo "::error::Plane did not return the assignees of the work item."
+            exit 1
+          fi
+          current=$(jq -c '[.assignees[] | if type == "object" then .id else . end]' <<<"$work_item")
+
+          # What GitHub has now decides, not the event: runs may not start in
+          # the order of the events.
+          logins=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --jq '.assignees[].login')
+          if grep -qixF "$CHANGED_LOGIN" <<<"$logins"; then
+            wanted=$(jq -c --arg id "$member_id" 'if index($id) then . else . + [$id] end' <<<"$current")
+            change="added to"
+          else
+            wanted=$(jq -c --arg id "$member_id" 'map(select(. != $id))' <<<"$current")
+            change="removed from"
+          fi
+          if [ "$wanted" = "$current" ]; then
+            echo "${external_id} already matches GitHub for '${CHANGED_LOGIN}'."
+            exit 0
+          fi
+
+          plane --request PATCH \
+            --data "$(jq -n --argjson assignees "$wanted" '{assignees: $assignees}')" \
+            "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+          echo "'${CHANGED_LOGIN}' ${change} ${external_id} in Plane."

@@ -1,7 +1,7 @@
 # Plane sync
 
 Plane's own GitHub integration is a paid feature, so GitHub issues are sent to
-Plane, and their state is kept in step, by a reusable workflow that calls
+Plane, and their state and assignees are kept in step, by a reusable workflow that calls
 Plane's REST API. It costs a few seconds of Actions time per event and needs no
 machine to be switched on.
 
@@ -14,9 +14,24 @@ member or collaborator; see the limits below):
 2. A work item is created in it, with the issue title and text,
    `external_source = github` and `external_id = <owner>/<repo>#<number>`. If
    the issue is opened already assigned, it is created in To do (the state an
-   assignment gives) instead of Backlog.
+   assignment gives) instead of Backlog. Its assignees are assigned too (see
+   Assignees).
 3. A link to the issue is added to the work item.
 4. The Plane identifier (for example `INTER-41`) is commented on the issue.
+
+### Assignees
+
+A Plane account is matched with a GitHub user by its **display name** (Plane:
+profile settings), which must be the GitHub login; case does not matter. Only
+members of the Plane project can be assigned. When there is no match, the run
+ends without error, with a warning in the log, and nobody is assigned.
+
+Assigning or unassigning someone on GitHub adds or removes **only that person**
+in the work item: whoever was added by hand in Plane stays. What the issue has
+when the run starts decides, so events that arrive out of order end in the same
+result. No comment is written; Plane's own activity log records the change.
+
+The caller must listen to `unassigned`, otherwise removals are never sent.
 
 ### Closing, reopening and assigning
 
@@ -54,6 +69,7 @@ ones, so of several events within seconds the last one wins, even if it changes
 nothing: a close followed at once by an assignment can lose the close.
 
 Comments, edits, labels, pull requests and Plane to GitHub sync are not done yet.
+A change of assignees made in Plane is not sent to GitHub.
 
 ## Set up (each repository)
 
@@ -75,7 +91,7 @@ Then add `.github/workflows/plane-sync.yml` to the repository:
 name: Sync issues with Plane
 on:
   issues:
-    types: [opened, closed, reopened, assigned]
+    types: [opened, closed, reopened, assigned, unassigned]
 permissions:
   issues: write
 jobs:
@@ -98,9 +114,9 @@ create a duplicate: Plane's behaviour for it is not documented.
 
 ## Limits and known gaps
 
-- Plane's API allows 60 requests per minute per key; a new issue uses three (four if it is opened
-  already assigned, because the states are read too) and a state change five (read the project, find the work item, read the states,
-  change, comment).
+- Plane's API allows 60 requests per minute per key; a new issue uses three (five if it is opened
+  already assigned, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
+  change, comment) and an assignee change four (project, work item, members, change).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
   the state job may run before the work item exists and then finds nothing;
   if it finds it, it is already in To do and nothing changes. Either way the
