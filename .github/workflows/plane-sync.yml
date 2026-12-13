@@ -54,7 +54,6 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body }}
           ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
           ISSUE_URL: ${{ github.event.issue.html_url }}
-          ISSUE_ASSIGNEE_LOGINS: ${{ join(github.event.issue.assignees.*.login, ',') }}
         run: |
           set -euo pipefail
 
@@ -100,9 +99,11 @@ jobs:
             exit 1
           fi
 
-          # An issue opened already assigned fires `assigned` at the same time and
-          # that run would not find the work item yet, so the work item is
-          # created directly in the state an assignment gives (see update-state).
+          # An assignment made at or right after opening may have run before the
+          # work item existed, so what the issue has now decides, not the event:
+          # the work item is created assigned and in the state an assignment
+          # gives (see update-state).
+          ISSUE_ASSIGNEE_LOGINS=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --jq '[.assignees[].login] | join(",")')
           initial_state_id=""
           if [ -n "$ISSUE_ASSIGNEE_LOGINS" ]; then
             states=$(plane "${plane_project_url}/states/")

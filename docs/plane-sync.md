@@ -24,7 +24,7 @@ member or collaborator; see the limits below):
 A Plane account is matched with a GitHub user by its **display name** (Plane:
 profile settings), which must be the GitHub login; case does not matter. Only
 members of the Plane project can be assigned. When there is no match, the run
-ends without error, with a warning in the log, and nobody is assigned.
+ends without error, with a warning in the log, and that person is not assigned.
 
 Assigning or unassigning someone on GitHub adds or removes **only that person**
 in the work item: whoever was added by hand in Plane stays. What the issue has
@@ -114,9 +114,10 @@ create a duplicate: Plane's behaviour for it is not documented.
 
 ## Limits and known gaps
 
-- Plane's API allows 60 requests per minute per key; a new issue uses three (five if it is opened
-  already assigned, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
-  change, comment) and an assignee change four (project, work item, members, change).
+- Plane's API allows 60 requests per minute per key; a new issue uses three (five if it already has
+  assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
+  change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
+  jobs, so it can use nine.
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
   the state job may run before the work item exists and then finds nothing;
   if it finds it, it is already in To do and nothing changes. Either way the
