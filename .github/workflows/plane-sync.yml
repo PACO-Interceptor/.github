@@ -349,7 +349,9 @@ jobs:
           CHANGED_LOGIN: ${{ github.event.assignee.login }}
           ACTION: ${{ github.event.action }}
           TITLE_CHANGED: ${{ github.event.changes.title != null }}
-          BODY_CHANGED: ${{ github.event.changes.body != null }}
+          # GitHub also sends a change of the body, from "", when only the title
+          # was edited.
+          BODY_CHANGED: ${{ github.event.changes.body != null && (github.event.changes.body.from != '' || github.event.changes.title == null) }}
         run: |
           set -euo pipefail
 
