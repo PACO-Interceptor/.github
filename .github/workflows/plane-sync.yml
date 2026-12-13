@@ -11,8 +11,9 @@ name: Sync issues with Plane
 # - Closed, reopened or assigned issue: it moves the state of that work item
 #   (see the second job and docs/plane-sync.md).
 # - Assigned or unassigned issue: it adds or removes that person in the work item.
-# - Edited issue: it copies the title or the text, whichever changed (both in the
-#   third job).
+# - Edited issue: it copies the title or the text, whichever changed.
+# - Comment of a person on an issue, created, edited or deleted: it does the same
+#   in the work item (assignees, edits and comments are the third job).
 on:
   workflow_call:
     secrets:
@@ -324,9 +325,16 @@ jobs:
             "${plane_project_url}/work-items/${work_item_id}/comments/" > /dev/null
 
   update-details:
+    # Comments of bots are left out, and in a public repository those of people
+    # outside the team, as in the creation job. `issue_comment` also fires for
+    # pull requests, which have no work item.
     if: >-
-      github.event_name == 'issues' &&
-      contains(fromJSON('["assigned", "unassigned", "edited"]'), github.event.action)
+      (github.event_name == 'issues' &&
+      contains(fromJSON('["assigned", "unassigned", "edited"]'), github.event.action)) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+      github.event.comment.user.type != 'Bot' &&
+      (github.event.repository.private ||
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Every run waits its turn and none is replaced: each one carries a
@@ -348,6 +356,8 @@ jobs:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           CHANGED_LOGIN: ${{ github.event.assignee.login }}
           ACTION: ${{ github.event.action }}
+          EVENT: ${{ github.event_name }}
+          COMMENT_ID: ${{ github.event.comment.id }}
           TITLE_CHANGED: ${{ github.event.changes.title != null }}
           # GitHub also sends a change of the body, from "", when only the title
           # was edited.
@@ -403,6 +413,62 @@ jobs:
             exit 0
           fi
           work_item_id=$(jq -r '.id' <<<"$work_item")
+
+          if [ "$EVENT" = "issue_comment" ]; then
+            comment_external_id="${external_id}/comment/${COMMENT_ID}"
+            comments_url="${plane_project_url}/work-items/${work_item_id}/comments/"
+
+            # The copy of this comment, if there is one; the list comes in pages.
+            plane_comment_id=""
+            cursor=""
+            while :; do
+              query=(--data-urlencode "per_page=100")
+              if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+              page=$(plane --get "${query[@]}" "$comments_url")
+              plane_comment_id=$(jq -r --arg id "$comment_external_id" '
+                [(if type == "array" then . else .results end)[] | select(.external_id == $id)]
+                | .[0].id // empty' <<<"$page")
+              cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+              if [ -n "$plane_comment_id" ] || [ -z "$cursor" ]; then break; fi
+            done
+
+            # What GitHub has now decides: a comment that is gone is not copied,
+            # even if this run was started by its creation or an edit.
+            comment=""
+            if [ "$ACTION" != "deleted" ]; then
+              error_file=$(mktemp)
+              if ! comment=$(gh api "repos/${GH_REPO}/issues/comments/${COMMENT_ID}" 2> "$error_file"); then
+                if ! grep -q 'HTTP 404' "$error_file"; then
+                  cat "$error_file" >&2
+                  exit 1
+                fi
+                comment=""
+              fi
+            fi
+
+            if [ -z "$comment" ]; then
+              if [ -n "$plane_comment_id" ]; then
+                plane --request DELETE "${comments_url}${plane_comment_id}/" > /dev/null
+                echo "Deleted comment ${COMMENT_ID} of ${external_id} in Plane."
+              fi
+              exit 0
+            fi
+
+            comment_html=$(jq -r '"<p><b>" + (.user.login | @html) + "</b> commented <a href=\"" + (.html_url | @html) + "\">on GitHub</a></p><pre>" + ((.body // "") | sub("\n+$"; "") | @html) + "</pre>"' <<<"$comment")
+            if [ -n "$plane_comment_id" ]; then
+              plane --request PATCH --data "$(jq -n --arg html "$comment_html" '{comment_html: $html}')" \
+                "${comments_url}${plane_comment_id}/" > /dev/null
+              echo "Updated comment ${COMMENT_ID} of ${external_id} in Plane."
+            elif [ "$ACTION" = "created" ]; then
+              plane --request POST --data "$(jq -n --arg html "$comment_html" --arg external_id "$comment_external_id" \
+                '{comment_html: $html, access: "INTERNAL", external_source: "github", external_id: $external_id}')" \
+                "$comments_url" > /dev/null
+              echo "Copied comment ${COMMENT_ID} of ${external_id} to Plane."
+            else
+              echo "Comment ${COMMENT_ID} of ${external_id} has no copy in Plane: the edit is ignored."
+            fi
+            exit 0
+          fi
 
           # Only the field edited on GitHub is written, with what the issue has
           # now. The description has the same layout as in the creation job.
