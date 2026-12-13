@@ -1,7 +1,7 @@
 # Plane sync
 
 Plane's own GitHub integration is a paid feature, so GitHub issues are sent to
-Plane, and their title, text, state and assignees are kept in step, by a reusable workflow that calls
+Plane, and their title, text, state, assignees and comments are kept in step, by a reusable workflow that calls
 Plane's REST API. It costs a few seconds of Actions time per event and needs no
 machine to be switched on.
 
@@ -25,6 +25,16 @@ Editing the title of an issue updates the name of its work item; editing its
 text updates the description. Only the field that changed on GitHub is written,
 and it overwrites what was typed in that field in Plane: notes that must survive
 go in Plane comments.
+
+### Comments
+
+A new comment on an issue is copied to its work item as an internal comment,
+with the author's GitHub login and a link to the original; editing or deleting
+it on GitHub does the same in Plane. In Plane its author is the owner of the API
+key. Every comment written from a person's account is copied, whatever tool
+wrote it; comments of bot accounts are not, nor are pull request comments,
+comments that existed before this, or (in a public repository) those of people
+outside the team. Comments written in Plane are left alone.
 
 ### Assignees
 
@@ -76,7 +86,7 @@ in order. GitHub keeps only the newest waiting run and cancels older waiting
 ones, so of several events within seconds the last one wins, even if it changes
 nothing: a close followed at once by an assignment can lose the close.
 
-Comments, labels, pull requests and Plane to GitHub sync are not done yet.
+Labels, pull requests and Plane to GitHub sync are not done yet.
 A change made in Plane is not sent to GitHub.
 
 ## Set up (each repository)
@@ -100,8 +110,8 @@ name: Sync issues with Plane
 on:
   issues:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled]
-  # Comments and labels are not copied yet: listening already saves another change
-  # in every repository, and a run whose jobs are all skipped uses no minutes.
+  # Labels are not copied yet: listening already saves another change in every
+  # repository, and a run whose jobs are all skipped uses no minutes.
   issue_comment:
     types: [created, edited, deleted]
 permissions:
@@ -129,7 +139,9 @@ create a duplicate: Plane's behaviour for it is not documented.
 - Plane's API allows 60 requests per minute per key; a new issue uses three (five if it already has
   assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
   change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
-  jobs, so it can use nine. An edit uses three (project, work item, change).
+  jobs, so it can use nine. An edit uses three (project, work item, change) and a comment three or four (project,
+  work item, list of comments and, if something changes, the change; one more
+  for every further page of 100 comments, up to 10 pages).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
   the state job may run before the work item exists and then finds nothing;
   if it finds it, it is already in To do and nothing changes. Either way the
