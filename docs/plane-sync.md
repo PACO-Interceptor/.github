@@ -134,6 +134,9 @@ create a duplicate: Plane's behaviour for it is not documented.
   the state job may run before the work item exists and then finds nothing;
   if it finds it, it is already in To do and nothing changes. Either way the
   creation job puts it in To do itself.
+- GitHub reports an empty change of the text when only the title is edited, so
+  such a change is ignored. The cost: text added to an empty issue in the same
+  edit as its title is copied only at the next edit of the text.
 - If the state changes but the comment fails, a re-run finds the work item
   already in the target state and does not comment again.
 - The description of the work item is the issue text inside a `<pre>` block, so

@@ -412,7 +412,7 @@ jobs:
               --arg title_changed "$TITLE_CHANGED" --arg body_changed "$BODY_CHANGED" \
               --arg external_id "$external_id" \
               '(if $title_changed == "true" then {name: .title[0:255]} else {} end)
-               + (if $body_changed == "true" then {description_html: ("<p>Opened by <b>" + (.user.login | @html) + "</b> in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ((.body // "") | @html) + "</pre>")} else {} end)' <<<"$issue")
+               + (if $body_changed == "true" then {description_html: ("<p>Opened by <b>" + (.user.login | @html) + "</b> in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ((.body // "") | sub("\n+$"; "") | @html) + "</pre>")} else {} end)' <<<"$issue")
             if [ "$payload" = "{}" ]; then
               echo "Neither the title nor the text of ${external_id} changed."
               exit 0
