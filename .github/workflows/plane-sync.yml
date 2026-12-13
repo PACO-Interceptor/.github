@@ -325,15 +325,16 @@ jobs:
             "${plane_project_url}/work-items/${work_item_id}/comments/" > /dev/null
 
   update-details:
-    # Comments of bots are left out, and in a public repository those of people
-    # outside the team, as in the creation job. `issue_comment` also fires for
+    # Comments of bots are left out, and in a public repository new ones of
+    # people outside the team, as in the creation job; an edit or a deletion only
+    # touches an existing copy. `issue_comment` also fires for
     # pull requests, which have no work item.
     if: >-
       (github.event_name == 'issues' &&
       contains(fromJSON('["assigned", "unassigned", "edited"]'), github.event.action)) ||
       (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
       github.event.comment.user.type != 'Bot' &&
-      (github.event.repository.private ||
+      (github.event.action != 'created' || github.event.repository.private ||
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -421,7 +422,9 @@ jobs:
             # The copy of this comment, if there is one; the list comes in pages.
             plane_comment_id=""
             cursor=""
-            while :; do
+            # A limit so that a wrong "next page" answer cannot use up the quota.
+            max_comment_pages=10
+            for ((page_number = 1; page_number <= max_comment_pages; page_number++)); do
               query=(--data-urlencode "per_page=100")
               if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
               page=$(plane --get "${query[@]}" "$comments_url")
@@ -444,6 +447,7 @@ jobs:
                 fi
                 comment=""
               fi
+              rm -f "$error_file"
             fi
 
             if [ -z "$comment" ]; then

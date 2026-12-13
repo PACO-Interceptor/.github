@@ -139,8 +139,9 @@ create a duplicate: Plane's behaviour for it is not documented.
 - Plane's API allows 60 requests per minute per key; a new issue uses three (five if it already has
   assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
   change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
-  jobs, so it can use nine. An edit uses three (project, work item, change) and a comment at least four (project,
-  work item, list of comments, change).
+  jobs, so it can use nine. An edit uses three (project, work item, change) and a comment three or four (project,
+  work item, list of comments and, if something changes, the change; one more
+  for every further page of 100 comments, up to 10 pages).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
   the state job may run before the work item exists and then finds nothing;
   if it finds it, it is already in To do and nothing changes. Either way the
