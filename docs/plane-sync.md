@@ -147,8 +147,11 @@ create a duplicate: Plane's behaviour for it is not documented.
 - Plane's API allows 60 requests per minute per key; a new issue uses three (five if it already has
   assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
   change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
-  jobs, so it can use nine. Labels add one request per label (two if it has to be created),
-  and a label change uses three or four. An edit uses three (project, work item, change) and a comment three or four (project,
+  jobs, so it can use nine. A new issue with labels uses one request
+  per label to look it up (one more if it has to be created) and one to set them
+  all; a label change uses three to five (project, work item, label look-up,
+  creation if missing, change). Every further page of 100 labels adds one request
+  per look-up, up to 10 pages. An edit uses three (project, work item, change) and a comment three or four (project,
   work item, list of comments and, if something changes, the change; one more
   for every further page of 100 comments, up to 10 pages).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
