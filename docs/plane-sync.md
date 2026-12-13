@@ -1,8 +1,9 @@
 # Plane sync
 
-Plane's own GitHub integration is a paid feature, so new GitHub issues are sent
-to Plane by a reusable workflow that calls Plane's REST API. It costs a few
-seconds of Actions time per issue and needs no machine to be switched on.
+Plane's own GitHub integration is a paid feature, so GitHub issues are sent to
+Plane, and their state is kept in step, by a reusable workflow that calls
+Plane's REST API. It costs a few seconds of Actions time per event and needs no
+machine to be switched on.
 
 ## What it does
 
@@ -11,11 +12,48 @@ member or collaborator; see the limits below):
 
 1. The Plane project is read to get its identifier (for example `INTER`).
 2. A work item is created in it, with the issue title and text,
-   `external_source = github` and `external_id = <owner>/<repo>#<number>`.
+   `external_source = github` and `external_id = <owner>/<repo>#<number>`. If
+   the issue is opened already assigned, it is created in To do (the state an
+   assignment gives) instead of Backlog.
 3. A link to the issue is added to the work item.
 4. The Plane identifier (for example `INTER-41`) is commented on the issue.
 
-Closing issues, state changes and Plane to GitHub sync are not done yet.
+### Closing, reopening and assigning
+
+When an issue is closed, reopened or assigned, the work item of that issue is
+looked up by its `external_id` and its state may change. GitHub decides only
+what it has (open or closed) and does not overwrite what was decided by hand in
+Plane:
+
+| Event on GitHub | State in Plane | When |
+|---|---|---|
+| Closed as completed | Done | always |
+| Closed as not planned or as duplicate | Cancelled | always |
+| Reopened | To do | always |
+| Assigned to someone | To do | only if the work item is in Backlog |
+
+Removing the last assignee changes nothing. States are found by their group
+(backlog, unstarted, completed, cancelled), not by name or id, because ids differ
+in each project; if a group has several states the default one is used, then the
+first by order.
+
+When the state changes, an internal comment on the work item says who did it on
+GitHub and why, with `external_source = github`. When nothing changes (for
+example an assignment on a work item that is already in progress) there is no
+comment.
+
+If no work item has the `external_id` of the issue, nothing is created and the
+run ends without error, with a notice in the log. That is the case for issues
+opened before this workflow existed, whose work items were created by Plane's
+own integration with another `external_id`: they have to be linked once by hand
+or with a script, otherwise a work item created here would duplicate them.
+
+Each issue has its own queue, so a close and a reopen seconds apart are applied
+in order. GitHub keeps only the newest waiting run and cancels older waiting
+ones, so of several events within seconds the last one wins, even if it changes
+nothing: a close followed at once by an assignment can lose the close.
+
+Comments, edits, labels, pull requests and Plane to GitHub sync are not done yet.
 
 ## Set up (each repository)
 
@@ -34,10 +72,10 @@ they can be created once there and shared with the repositories instead.
 Then add `.github/workflows/plane-sync.yml` to the repository:
 
 ```yaml
-name: Send new issues to Plane
+name: Sync issues with Plane
 on:
   issues:
-    types: [opened]
+    types: [opened, closed, reopened, assigned]
 permissions:
   issues: write
 jobs:
@@ -60,10 +98,20 @@ create a duplicate: Plane's behaviour for it is not documented.
 
 ## Limits and known gaps
 
-- Plane's API allows 60 requests per minute per key; each issue uses three.
+- Plane's API allows 60 requests per minute per key; a new issue uses three (four if it is opened
+  already assigned, because the states are read too) and a state change five (read the project, find the work item, read the states,
+  change, comment).
+- An issue opened already assigned fires `opened` and `assigned` almost at once:
+  the state job may run before the work item exists and then finds nothing;
+  if it finds it, it is already in To do and nothing changes. Either way the
+  creation job puts it in To do itself.
+- If the state changes but the comment fails, a re-run finds the work item
+  already in the target state and does not comment again.
 - The description of the work item is the issue text inside a `<pre>` block, so
   Markdown is shown as plain text.
-- In a private repository every issue is sent, because only people with access
+- The state job has no author filter, because it only touches work items that
+  already exist.
+- For opened issues: in a private repository every issue is sent, because only people with access
   can open one; that includes issues opened by a GitHub App or a bot that has
   access. In a public repository the filter uses GitHub's author association
   (owner, member or collaborator). A member whose membership of the
