@@ -52,7 +52,9 @@ The organization's issue fields `Priority`, `Start date` and `Target date` go to
 the priority, start date and due date of the work item. Only the field that
 changed is written (a date goes with the other one, if the issue has it), and
 clearing it on GitHub clears it in Plane. The `Effort` field and any other are
-not copied. The caller must listen to `field_added` and `field_removed`.
+not copied. The options of `Priority` must be named `Urgent`, `High`, `Medium`
+and `Low` (Plane's names, in any case), or Plane refuses them. The caller must
+listen to `field_added` and `field_removed`.
 
 ### Assignees
 
