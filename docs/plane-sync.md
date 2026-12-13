@@ -43,7 +43,8 @@ A new work item gets the labels of its issue, and adding or removing a label on
 GitHub adds or removes **only that label**: the ones put by hand in Plane stay.
 Labels are matched by name, in any case; a label the Plane project lacks is
 created with its GitHub colour. The label `plane` is ignored. Renaming or
-recolouring a label is not copied.
+recolouring a label is not copied. Creating labels needs the `Admin` role in the
+Plane project for the account that owns the API key.
 
 ### Assignees
 

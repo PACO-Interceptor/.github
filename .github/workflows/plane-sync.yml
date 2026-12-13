@@ -178,27 +178,18 @@ jobs:
             echo "$label_id"
           }
 
-          label_ids='[]'
-          while IFS= read -r label; do
-            name=$(jq -r '.name' <<<"$label")
-            if [ "${name,,}" = "$ignored_label" ]; then continue; fi
-            label_id=$(find_or_create_label "$name" "$(jq -r '.color' <<<"$label")")
-            label_ids=$(jq -c --arg id "$label_id" '. + [$id]' <<<"$label_ids")
-          done < <(jq -c '.labels[]' <<<"$issue")
-
           work_item_payload=$(jq -n \
             --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
             --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" \
             --arg external_id "$external_id" --arg state "$initial_state_id" \
-            --argjson assignees "$assignee_ids" --argjson labels "$label_ids" \
+            --argjson assignees "$assignee_ids" \
             '{
               name: $title[0:255],
               description_html: ("<p>Opened by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ($body | @html) + "</pre>"),
               external_source: "github",
               external_id: $external_id
             } + (if $state != "" then {state: $state} else {} end)
-              + (if ($assignees | length) > 0 then {assignees: $assignees} else {} end)
-              + (if ($labels | length) > 0 then {labels: $labels} else {} end)')
+              + (if ($assignees | length) > 0 then {assignees: $assignees} else {} end)')
 
           work_item=$(plane --request POST --data "$work_item_payload" "${plane_project_url}/work-items/")
           work_item_id=$(jq -r '.id // empty' <<<"$work_item")
@@ -218,6 +209,20 @@ jobs:
           plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
 
           gh issue comment "$ISSUE_NUMBER" --body "Plane work item: [${plane_key}](${plane_url})"
+
+          # Labels go last: a problem with one of them turns the run red but the
+          # work item, its link and the comment are already there.
+          label_ids='[]'
+          while IFS= read -r label; do
+            name=$(jq -r '.name' <<<"$label")
+            if [ "${name,,}" = "$ignored_label" ]; then continue; fi
+            label_id=$(find_or_create_label "$name" "$(jq -r '.color' <<<"$label")")
+            label_ids=$(jq -c --arg id "$label_id" '. + [$id]' <<<"$label_ids")
+          done < <(jq -c '.labels[]' <<<"$issue")
+          if [ "$label_ids" != "[]" ]; then
+            plane --request PATCH --data "$(jq -n --argjson labels "$label_ids" '{labels: $labels}')" \
+              "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+          fi
 
   update-state:
     # No author filter here: an issue that was not sent to Plane has no work
