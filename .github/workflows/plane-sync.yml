@@ -13,8 +13,10 @@ name: Sync issues with Plane
 # - Assigned or unassigned issue: it adds or removes that person in the work item.
 # - Edited issue: it copies the title or the text, whichever changed.
 # - Labelled or unlabelled issue: it adds or removes that label in the work item.
+# - Priority, start date or target date set or cleared: it copies that field.
 # - Comment of a person on an issue, created, edited or deleted: it does the same
-#   in the work item (assignees, edits, labels and comments are the third job).
+#   in the work item (assignees, edits, labels, fields and comments are the third
+#   job).
 on:
   workflow_call:
     secrets:
@@ -219,9 +221,16 @@ jobs:
             label_id=$(find_or_create_label "$name" "$(jq -r '.color' <<<"$label")")
             label_ids=$(jq -c --arg id "$label_id" '. + [$id]' <<<"$label_ids")
           done < <(jq -c '.labels[]' <<<"$issue")
-          if [ "$label_ids" != "[]" ]; then
-            plane --request PATCH --data "$(jq -n --argjson labels "$label_ids" '{labels: $labels}')" \
-              "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+          # Priority and dates are the organization's issue fields, set here too.
+          details=$(jq -c --argjson labels "$label_ids" '
+            def field($name): [.issue_field_values[]? | select(.issue_field_name == $name)][0];
+            (if ($labels | length) > 0 then {labels: $labels} else {} end)
+            + (field("Priority").single_select_option.name as $priority
+               | if $priority then {priority: ($priority | ascii_downcase)} else {} end)
+            + (field("Start date").value as $start | if $start then {start_date: $start[0:10]} else {} end)
+            + (field("Target date").value as $target | if $target then {target_date: $target[0:10]} else {} end)' <<<"$issue")
+          if [ "$details" != "{}" ]; then
+            plane --request PATCH --data "$details" "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
           fi
 
   update-state:
@@ -388,7 +397,8 @@ jobs:
     # pull requests, which have no work item.
     if: >-
       (github.event_name == 'issues' &&
-      contains(fromJSON('["assigned", "unassigned", "edited", "labeled", "unlabeled"]'), github.event.action)) ||
+      contains(fromJSON('["assigned", "unassigned", "edited", "labeled", "unlabeled", "field_added", "field_removed"]'),
+      github.event.action)) ||
       (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
       github.event.comment.user.type != 'Bot' &&
       (github.event.action != 'created' || github.event.repository.private ||
@@ -418,6 +428,7 @@ jobs:
           COMMENT_ID: ${{ github.event.comment.id }}
           CHANGED_LABEL: ${{ github.event.label.name }}
           CHANGED_LABEL_COLOR: ${{ github.event.label.color }}
+          CHANGED_FIELD: ${{ github.event.issue_field.name }}
           TITLE_CHANGED: ${{ github.event.changes.title != null }}
           # GitHub also sends a change of the body, from "", when only the title
           # was edited.
@@ -604,6 +615,30 @@ jobs:
             plane --request PATCH --data "$(jq -n --argjson labels "$wanted" '{labels: $labels}')" \
               "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
             echo "Label '${CHANGED_LABEL}' ${change} ${external_id} in Plane."
+            exit 0
+          fi
+
+          if [ "$ACTION" = "field_added" ] || [ "$ACTION" = "field_removed" ]; then
+            issue=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}")
+            # Only the changed field is written, with what the issue has now.
+            # With a date goes the other one if GitHub has it, so that Plane
+            # never sees a new start date after an old target date.
+            payload=$(jq -c --arg field "$CHANGED_FIELD" '
+              def value($name): [.issue_field_values[]? | select(.issue_field_name == $name)][0]
+                | if . == null then null else (.single_select_option.name // .value) end;
+              def date($name): value($name) | if . then .[0:10] else null end;
+              def dates($changed; $key; $other; $other_key):
+                {($key): date($changed)} + (date($other) as $value | if $value then {($other_key): $value} else {} end);
+              if $field == "Priority" then {priority: (value("Priority") // "none" | ascii_downcase)}
+              elif $field == "Start date" then dates("Start date"; "start_date"; "Target date"; "target_date")
+              elif $field == "Target date" then dates("Target date"; "target_date"; "Start date"; "start_date")
+              else {} end' <<<"$issue")
+            if [ "$payload" = "{}" ]; then
+              echo "The field '${CHANGED_FIELD}' is not copied to Plane."
+              exit 0
+            fi
+            plane --request PATCH --data "$payload" "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+            echo "Field '${CHANGED_FIELD}' of ${external_id} set in Plane: ${payload}"
             exit 0
           fi
 
