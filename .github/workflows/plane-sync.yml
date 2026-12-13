@@ -12,8 +12,9 @@ name: Sync issues with Plane
 #   (see the second job and docs/plane-sync.md).
 # - Assigned or unassigned issue: it adds or removes that person in the work item.
 # - Edited issue: it copies the title or the text, whichever changed.
+# - Labelled or unlabelled issue: it adds or removes that label in the work item.
 # - Comment of a person on an issue, created, edited or deleted: it does the same
-#   in the work item (assignees, edits and comments are the third job).
+#   in the work item (assignees, edits, labels and comments are the third job).
 on:
   workflow_call:
     secrets:
@@ -56,6 +57,8 @@ jobs:
           ISSUE_URL: ${{ github.event.issue.html_url }}
         run: |
           set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
 
           for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
             if [ -z "${!required}" ]; then
@@ -135,6 +138,46 @@ jobs:
             done
           fi
 
+          # Label of the old integration: inside Plane it says nothing.
+          ignored_label="plane"
+          # A limit so that a wrong "next page" answer cannot use up the quota.
+          max_label_pages=10
+
+          # Prints the id of the project label with that name (any case), or nothing.
+          find_label() {
+            local cursor="" found="" page query page_number
+            for ((page_number = 1; page_number <= max_label_pages; page_number++)); do
+              query=(--data-urlencode "per_page=100")
+              if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+              page=$(plane --get "${query[@]}" "${plane_project_url}/labels/")
+              found=$(jq -r --arg name "$1" '
+                [(if type == "array" then . else .results end)[] | select((.name | ascii_downcase) == ($name | ascii_downcase))]
+                | .[0].id // empty' <<<"$page")
+              cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+              if [ -n "$found" ] || [ -z "$cursor" ]; then break; fi
+            done
+            echo "$found"
+          }
+
+          # Same, creating the label with its GitHub colour when the project lacks it.
+          find_or_create_label() {
+            local label_id created
+            label_id=$(find_label "$1")
+            if [ -z "$label_id" ]; then
+              if created=$(plane --request POST --data "$(jq -n --arg name "$1" --arg color "#$2" '{name: $name, color: $color}')" "${plane_project_url}/labels/"); then
+                label_id=$(jq -r '.id // empty' <<<"$created")
+              else
+                # The run of another issue may have created it just now.
+                label_id=$(find_label "$1")
+              fi
+            fi
+            if [ -z "$label_id" ]; then
+              echo "::error::Could not find or create the label '$1' in Plane." >&2
+              return 1
+            fi
+            echo "$label_id"
+          }
+
           work_item_payload=$(jq -n \
             --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
             --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" \
@@ -166,6 +209,20 @@ jobs:
           plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
 
           gh issue comment "$ISSUE_NUMBER" --body "Plane work item: [${plane_key}](${plane_url})"
+
+          # Labels go last: a problem with one of them turns the run red but the
+          # work item, its link and the comment are already there.
+          label_ids='[]'
+          while IFS= read -r label; do
+            name=$(jq -r '.name' <<<"$label")
+            if [ "${name,,}" = "$ignored_label" ]; then continue; fi
+            label_id=$(find_or_create_label "$name" "$(jq -r '.color' <<<"$label")")
+            label_ids=$(jq -c --arg id "$label_id" '. + [$id]' <<<"$label_ids")
+          done < <(jq -c '.labels[]' <<<"$issue")
+          if [ "$label_ids" != "[]" ]; then
+            plane --request PATCH --data "$(jq -n --argjson labels "$label_ids" '{labels: $labels}')" \
+              "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+          fi
 
   update-state:
     # No author filter here: an issue that was not sent to Plane has no work
@@ -331,7 +388,7 @@ jobs:
     # pull requests, which have no work item.
     if: >-
       (github.event_name == 'issues' &&
-      contains(fromJSON('["assigned", "unassigned", "edited"]'), github.event.action)) ||
+      contains(fromJSON('["assigned", "unassigned", "edited", "labeled", "unlabeled"]'), github.event.action)) ||
       (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
       github.event.comment.user.type != 'Bot' &&
       (github.event.action != 'created' || github.event.repository.private ||
@@ -359,12 +416,16 @@ jobs:
           ACTION: ${{ github.event.action }}
           EVENT: ${{ github.event_name }}
           COMMENT_ID: ${{ github.event.comment.id }}
+          CHANGED_LABEL: ${{ github.event.label.name }}
+          CHANGED_LABEL_COLOR: ${{ github.event.label.color }}
           TITLE_CHANGED: ${{ github.event.changes.title != null }}
           # GitHub also sends a change of the body, from "", when only the title
           # was edited.
           BODY_CHANGED: ${{ github.event.changes.body != null && (github.event.changes.body.from != '' || github.event.changes.title == null) }}
         run: |
           set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
 
           for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
             if [ -z "${!required}" ]; then
@@ -471,6 +532,78 @@ jobs:
             else
               echo "Comment ${COMMENT_ID} of ${external_id} has no copy in Plane: the edit is ignored."
             fi
+            exit 0
+          fi
+
+          if [ "$ACTION" = "labeled" ] || [ "$ACTION" = "unlabeled" ]; then
+            # Label of the old integration: inside Plane it says nothing.
+            ignored_label="plane"
+            # A limit so that a wrong "next page" answer cannot use up the quota.
+            max_label_pages=10
+
+            # Prints the id of the project label with that name (any case), or nothing.
+            find_label() {
+              local cursor="" found="" page query page_number
+              for ((page_number = 1; page_number <= max_label_pages; page_number++)); do
+                query=(--data-urlencode "per_page=100")
+                if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+                page=$(plane --get "${query[@]}" "${plane_project_url}/labels/")
+                found=$(jq -r --arg name "$1" '
+                  [(if type == "array" then . else .results end)[] | select((.name | ascii_downcase) == ($name | ascii_downcase))]
+                  | .[0].id // empty' <<<"$page")
+                cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+                if [ -n "$found" ] || [ -z "$cursor" ]; then break; fi
+              done
+              echo "$found"
+            }
+
+            # Same, creating the label with its GitHub colour when the project lacks it.
+            find_or_create_label() {
+              local label_id created
+              label_id=$(find_label "$1")
+              if [ -z "$label_id" ]; then
+                if created=$(plane --request POST --data "$(jq -n --arg name "$1" --arg color "#$2" '{name: $name, color: $color}')" "${plane_project_url}/labels/"); then
+                  label_id=$(jq -r '.id // empty' <<<"$created")
+                else
+                  # The run of another issue may have created it just now.
+                  label_id=$(find_label "$1")
+                fi
+              fi
+              if [ -z "$label_id" ]; then
+                echo "::error::Could not find or create the label '$1' in Plane." >&2
+                return 1
+              fi
+              echo "$label_id"
+            }
+
+            if [ "${CHANGED_LABEL,,}" = "$ignored_label" ]; then
+              echo "The label '${CHANGED_LABEL}' is not copied to Plane."
+              exit 0
+            fi
+            if ! jq -e '.labels | type == "array"' <<<"$work_item" > /dev/null; then
+              echo "::error::Plane did not return the labels of the work item."
+              exit 1
+            fi
+            current=$(jq -c '[.labels[] | if type == "object" then .id else . end]' <<<"$work_item")
+
+            # What GitHub has now decides, as with the assignees.
+            names=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --jq '.labels[].name')
+            if grep -qixF -- "$CHANGED_LABEL" <<<"$names"; then
+              label_id=$(find_or_create_label "$CHANGED_LABEL" "$CHANGED_LABEL_COLOR")
+              wanted=$(jq -c --arg id "$label_id" 'if index($id) then . else . + [$id] end' <<<"$current")
+              change="added to"
+            else
+              label_id=$(find_label "$CHANGED_LABEL")
+              wanted=$(jq -c --arg id "$label_id" 'map(select(. != $id))' <<<"$current")
+              change="removed from"
+            fi
+            if [ "$wanted" = "$current" ]; then
+              echo "${external_id} already matches GitHub for the label '${CHANGED_LABEL}'."
+              exit 0
+            fi
+            plane --request PATCH --data "$(jq -n --argjson labels "$wanted" '{labels: $labels}')" \
+              "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+            echo "Label '${CHANGED_LABEL}' ${change} ${external_id} in Plane."
             exit 0
           fi
 

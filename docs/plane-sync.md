@@ -1,7 +1,8 @@
 # Plane sync
 
 Plane's own GitHub integration is a paid feature, so GitHub issues are sent to
-Plane, and their title, text, state, assignees and comments are kept in step, by a reusable workflow that calls
+Plane, and their title, text, state, assignees, labels and comments are kept in
+step, by a reusable workflow that calls
 Plane's REST API. It costs a few seconds of Actions time per event and needs no
 machine to be switched on.
 
@@ -35,6 +36,15 @@ key. Every comment written from a person's account is copied, whatever tool
 wrote it; comments of bot accounts are not, nor are pull request comments,
 comments that existed before this, or (in a public repository) those of people
 outside the team. Comments written in Plane are left alone.
+
+### Labels
+
+A new work item gets the labels of its issue, and adding or removing a label on
+GitHub adds or removes **only that label**: the ones put by hand in Plane stay.
+Labels are matched by name, in any case; a label the Plane project lacks is
+created with its GitHub colour. The label `plane` is ignored. Renaming or
+recolouring a label is not copied. Creating labels needs the `Admin` role in the
+Plane project for the account that owns the API key.
 
 ### Assignees
 
@@ -86,7 +96,7 @@ in order. GitHub keeps only the newest waiting run and cancels older waiting
 ones, so of several events within seconds the last one wins, even if it changes
 nothing: a close followed at once by an assignment can lose the close.
 
-Labels, pull requests and Plane to GitHub sync are not done yet.
+Pull requests and Plane to GitHub sync are not done yet.
 A change made in Plane is not sent to GitHub.
 
 ## Set up (each repository)
@@ -110,8 +120,6 @@ name: Sync issues with Plane
 on:
   issues:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled]
-  # Labels are not copied yet: listening already saves another change in every
-  # repository, and a run whose jobs are all skipped uses no minutes.
   issue_comment:
     types: [created, edited, deleted]
 permissions:
@@ -139,7 +147,11 @@ create a duplicate: Plane's behaviour for it is not documented.
 - Plane's API allows 60 requests per minute per key; a new issue uses three (five if it already has
   assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
   change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
-  jobs, so it can use nine. An edit uses three (project, work item, change) and a comment three or four (project,
+  jobs, so it can use nine. A new issue with labels uses one request
+  per label to look it up (one more if it has to be created) and one to set them
+  all; a label change uses three to five (project, work item, label look-up,
+  creation if missing, change). Every further page of 100 labels adds one request
+  per look-up, up to 10 pages. An edit uses three (project, work item, change) and a comment three or four (project,
   work item, list of comments and, if something changes, the change; one more
   for every further page of 100 comments, up to 10 pages).
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
