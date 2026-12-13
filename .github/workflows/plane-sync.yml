@@ -10,8 +10,9 @@ name: Sync issues with Plane
 #   Plane identifier (for example INTER-41) on the issue.
 # - Closed, reopened or assigned issue: it moves the state of that work item
 #   (see the second job and docs/plane-sync.md).
-# - Assigned or unassigned issue: it adds or removes that person in the work item
-#   (see the third job).
+# - Assigned or unassigned issue: it adds or removes that person in the work item.
+# - Edited issue: it copies the title or the text, whichever changed (both in the
+#   third job).
 on:
   workflow_call:
     secrets:
@@ -36,7 +37,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: plane-assignees-${{ github.repository }}-${{ github.event.issue.number }}
+      group: plane-item-${{ github.repository }}-${{ github.event.issue.number }}
       cancel-in-progress: false
       queue: max
     steps:
@@ -50,8 +51,6 @@ jobs:
           # Issue text is untrusted: it only travels through environment
           # variables and jq --arg, never inside the shell script itself.
           ISSUE_NUMBER: ${{ github.event.issue.number }}
-          ISSUE_TITLE: ${{ github.event.issue.title }}
-          ISSUE_BODY: ${{ github.event.issue.body }}
           ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
           ISSUE_URL: ${{ github.event.issue.html_url }}
         run: |
@@ -99,11 +98,14 @@ jobs:
             exit 1
           fi
 
-          # An assignment made at or right after opening may have run before the
-          # work item existed, so what the issue has now decides, not the event:
-          # the work item is created assigned and in the state an assignment
-          # gives (see update-state).
-          ISSUE_ASSIGNEE_LOGINS=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --jq '[.assignees[].login] | join(",")')
+          # An edit or an assignment made at or right after opening may have run
+          # before the work item existed, so what the issue has now decides, not
+          # the event. An assigned issue gives an assigned work item in the state
+          # an assignment gives (see update-state).
+          issue=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}")
+          ISSUE_TITLE=$(jq -r '.title' <<<"$issue")
+          ISSUE_BODY=$(jq -r '.body // ""' <<<"$issue")
+          ISSUE_ASSIGNEE_LOGINS=$(jq -r '[.assignees[].login] | join(",")' <<<"$issue")
           initial_state_id=""
           if [ -n "$ISSUE_ASSIGNEE_LOGINS" ]; then
             states=$(plane "${plane_project_url}/states/")
@@ -321,22 +323,22 @@ jobs:
           plane --request POST --data "$comment_payload" \
             "${plane_project_url}/work-items/${work_item_id}/comments/" > /dev/null
 
-  update-assignees:
+  update-details:
     if: >-
       github.event_name == 'issues' &&
-      contains(fromJSON('["assigned", "unassigned"]'), github.event.action)
+      contains(fromJSON('["assigned", "unassigned", "edited"]'), github.event.action)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Every run waits its turn and none is replaced: each one carries a
-    # different person, and two of them must not rewrite the list at once.
+    # different change, and two of them must not rewrite the assignees at once.
     concurrency:
-      group: plane-assignees-${{ github.repository }}-${{ github.event.issue.number }}
+      group: plane-item-${{ github.repository }}-${{ github.event.issue.number }}
       cancel-in-progress: false
       queue: max
     permissions:
       issues: read
     steps:
-      - name: Add or remove that person in the Plane work item
+      - name: Copy the change of the issue to the Plane work item
         env:
           PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
           PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
@@ -345,6 +347,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           CHANGED_LOGIN: ${{ github.event.assignee.login }}
+          ACTION: ${{ github.event.action }}
+          TITLE_CHANGED: ${{ github.event.changes.title != null }}
+          BODY_CHANGED: ${{ github.event.changes.body != null }}
         run: |
           set -euo pipefail
 
@@ -396,6 +401,24 @@ jobs:
             exit 0
           fi
           work_item_id=$(jq -r '.id' <<<"$work_item")
+
+          # Only the field edited on GitHub is written, with what the issue has
+          # now. The description has the same layout as in the creation job.
+          if [ "$ACTION" = "edited" ]; then
+            issue=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}")
+            payload=$(jq -c \
+              --arg title_changed "$TITLE_CHANGED" --arg body_changed "$BODY_CHANGED" \
+              --arg external_id "$external_id" \
+              '(if $title_changed == "true" then {name: .title[0:255]} else {} end)
+               + (if $body_changed == "true" then {description_html: ("<p>Opened by <b>" + (.user.login | @html) + "</b> in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ((.body // "") | @html) + "</pre>")} else {} end)' <<<"$issue")
+            if [ "$payload" = "{}" ]; then
+              echo "Neither the title nor the text of ${external_id} changed."
+              exit 0
+            fi
+            plane --request PATCH --data "$payload" "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+            echo "Updated $(jq -r 'keys | join(" and ")' <<<"$payload") of ${external_id} in Plane."
+            exit 0
+          fi
 
           members=$(plane "${plane_project_url}/project-members/")
           member_id=$(jq -r --arg login "$CHANGED_LOGIN" '
