@@ -226,6 +226,12 @@ create a duplicate: Plane's behaviour for it is not documented.
   stays in the work item, and keeps counting with the state it had, until it is
   deleted by hand in Plane. Linking an issue from the sidebar fires no event
   either: it is picked up at the next event of the pull request.
+- A pull request with `Closes` merged into a branch that is not the default
+  one does not close its issue, and this job does not move the work item
+  either: it stays in the state it had until someone closes the issue.
+- The caller must grant `pull-requests: read`, even if it sends no pull
+  request events: the reusable workflow asks for it, and without it the whole
+  run can fail, including the jobs that sync issues.
 - A pull request only reaches work items in the Plane project of its own
   repository. An issue of another repository that has its work item in another
   project is skipped.
