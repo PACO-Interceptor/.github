@@ -729,6 +729,9 @@ jobs:
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           RUN_ID: ${{ github.run_id }}
+          # Only set when the description was edited. Like all text of the pull
+          # request, it is untrusted and never goes inside the script itself.
+          PREVIOUS_BODY: ${{ github.event.changes.body.from }}
         run: |
           set -euo pipefail
           # A failure inside a function called in $(...) must stop the script.
@@ -826,7 +829,16 @@ jobs:
           referenced_issues=$(printf '%s\n%s\n' "$closing_issues" "$described_issues" \
             | awk 'NF && !seen[tolower($0)]++')
 
-          if [ -z "$referenced_issues" ]; then
+          # Compared with everything referenced now, so an issue that stays
+          # linked from the sidebar keeps its link.
+          removed_issues=""
+          for issue in $(issues_referenced_in "$PREVIOUS_BODY" | awk '!seen[tolower($0)]++'); do
+            if ! grep -qixF -- "$issue" <<<"$referenced_issues"; then
+              removed_issues+="${issue}"$'\n'
+            fi
+          done
+
+          if [ -z "$referenced_issues" ] && [ -z "$removed_issues" ]; then
             echo "::notice::The pull request references no issue of ${REPOSITORY_OWNER}: nothing is changed."
             exit 0
           fi
@@ -1014,4 +1026,25 @@ jobs:
             # The links as they are now, without reading them again.
             links=$(jq -c --argjson link "$link_payload" 'map(select(.url != $link.url)) + [$link]' <<<"$links")
             move_work_item "$issue" "$work_item" "$links" "pull request ${GH_REPO}#${PR_NUMBER} ${what_happened}"
+          done
+
+          for issue in $removed_issues; do
+            work_item=$(find_work_item "$issue")
+            if [ -z "$work_item" ]; then
+              echo "::notice::No Plane work item has external_id ${issue}: nothing is changed for it."
+              continue
+            fi
+            work_item_id=$(jq -r '.id' <<<"$work_item")
+
+            links=$(list_links "$work_item_id")
+            link_ids=$(jq -r --arg url "$pull_request_url" '.[] | select(.url == $url) | .id' <<<"$links")
+            # A work item that never got the link is none of this pull request's business.
+            if [ -z "$link_ids" ]; then continue; fi
+            for link_id in $link_ids; do
+              plane --request DELETE "${plane_project_url}/work-items/${work_item_id}/links/${link_id}/" > /dev/null
+            done
+            echo "Removed the link of the pull request from ${issue}."
+
+            links=$(jq -c --arg url "$pull_request_url" 'map(select(.url != $url))' <<<"$links")
+            move_work_item "$issue" "$work_item" "$links" "pull request ${GH_REPO}#${PR_NUMBER} no longer references this issue"
           done
