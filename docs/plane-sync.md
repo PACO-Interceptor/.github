@@ -163,8 +163,10 @@ plan, private repositories cannot read organization-level secrets or variables
 (GitHub's documentation says so), so the three values below are created **in
 each repository** (Settings, Secrets and variables, Actions):
 
-- Secret `PLANE_API_KEY`: a Plane workspace access token (Plane: Workspace
-  settings, Access tokens). Never write it in a file or a message.
+- Secret `PLANE_API_KEY`: a personal access token of the shared Plane account
+  `GitHub Sync` (signed in with Google), without expiry, created in the settings
+  of its profile. It is not a workspace token. Never write it in a file or a
+  message.
 - Variables `PLANE_WORKSPACE_SLUG` and `PLANE_PROJECT_ID`.
 
 If the organization moves to a plan that allows organization-level secrets,
@@ -204,8 +206,35 @@ which one (`Created INTER-41 (id ...)`): finish it by hand in Plane or delete it
 Do not re-run the workflow for that issue, because a repeated `external_id` may
 create a duplicate: Plane's behaviour for it is not documented.
 
+## If it stops working
+
+When a job fails, the workflow opens an issue with the label `plane-sync-failure`
+in the repository where it failed, or comments on the one that is already open. It
+links the failed run and mentions whoever triggered it, unless it was a bot. The
+log of the run has the error. The usual causes:
+
+- `PLANE_API_KEY` is missing or its token was revoked: sign in to Plane as
+  `GitHub Sync` (any of the four owners can), create a personal access token in
+  the settings of its profile and set it as the secret `PLANE_API_KEY` in each
+  of the three repositories.
+- The account `GitHub Sync` has no role in the Plane project: give it the
+  `Admin` role, which creating labels and states needs.
+- `PLANE_WORKSPACE_SLUG` or `PLANE_PROJECT_ID` is missing or wrong: fix the
+  variable in the repository.
+- Plane is down: wait until it is back.
+- The workflow cannot be found or is not allowed: check the Actions setting
+  described at the end of [Set up](#set-up-each-repository). No job starts then,
+  so no issue is opened either.
+
+Once it is fixed, re-run the failed runs and close the issue. The exception is
+the run of an opened issue whose log already says `Created ...`: finish that
+work item as described in [If a step fails](#if-a-step-fails), without
+re-running it.
+
 ## Limits and known gaps
 
+- Issues with the label `plane-sync-failure` are never synced. If the job that
+  opens them fails too, all that is left is the red run.
 - Plane's API allows 60 requests per minute per key; a new issue uses three (five if it already has
   assignees, because the states and the members are read too), a state change five (read the project, find the work item, read the states,
   change, comment) and an assignee change four (project, work item, members, change); an assignment runs both the state and the assignee
