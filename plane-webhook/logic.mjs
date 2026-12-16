@@ -1,0 +1,226 @@
+// Logic of the Worker that receives Plane's webhook and starts the sync workflow
+// in the repository of the issue (see worker.mjs). Only web APIs are used
+// (no Buffer, no node:*): a Cloudflare Worker has no Node APIs by default, while
+// Node has these, so the tests run without installing anything.
+
+const ORGANIZATION = "PACO-Interceptor";
+const WORKFLOW_FILE = "plane-sync.yml";
+const WORKFLOW_REF = "main";
+
+const STATE_CHANGE_EVENT = "workitem.updated";
+const SYNCED_EXTERNAL_SOURCE = "github";
+// The number must end the id: comments synced to Plane have longer ids.
+const ISSUE_EXTERNAL_ID_PATTERN = new RegExp(
+  `^(${ORGANIZATION}/([A-Za-z0-9_.-]+))#([0-9]+)$`,
+);
+
+const GITHUB_API_URL = "https://api.github.com";
+const GITHUB_API_VERSION = "2022-11-28";
+// GitHub answers 403 to requests without a User-Agent, and Workers add none.
+const USER_AGENT = "plane-webhook-worker";
+const MAX_ERROR_TEXT_LENGTH = 500;
+
+const MILLISECONDS_PER_SECOND = 1000;
+// Backdated, as GitHub recommends, in case this clock is ahead of theirs.
+const JWT_BACKDATE_SECONDS = 60;
+// GitHub refuses App tokens that live longer than 10 minutes.
+const JWT_LIFETIME_SECONDS = 540;
+
+const HEX_PATTERN = /^([0-9a-f]{2})+$/i;
+const HEX_RADIX = 16;
+const HEX_CHARACTERS_PER_BYTE = 2;
+
+const DER_SEQUENCE_TAG = 0x30;
+const DER_OCTET_STRING_TAG = 0x04;
+// Lengths from this value on do not fit in one byte: the first byte then says
+// how many bytes the length takes.
+const DER_LONG_FORM_THRESHOLD = 0x80;
+const BITS_PER_BYTE = 8;
+const BYTE_MASK = 0xff;
+// PKCS#8 version 0 followed by the algorithm identifier of rsaEncryption.
+const PKCS8_RSA_PREFIX = [
+  0x02, 0x01, 0x00,
+  0x30, 0x0d,
+  0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+  0x05, 0x00,
+];
+
+const textEncoder = new TextEncoder();
+
+/**
+ * Says whether `signatureHeader` is the hex HMAC-SHA256 of `rawBody` with `secret`.
+ * A missing or malformed header is a false, not an error, so the caller answers 401.
+ */
+export async function verifySignature(rawBody, signatureHeader, secret) {
+  if (!signatureHeader || !HEX_PATTERN.test(signatureHeader)) return false;
+  const signature = Uint8Array.from(
+    signatureHeader.match(/../g),
+    (hexByte) => parseInt(hexByte, HEX_RADIX),
+  );
+  const key = await crypto.subtle.importKey(
+    "raw",
+    textEncoder.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["verify"],
+  );
+  // `verify` compares in constant time, unlike comparing two hex strings.
+  return crypto.subtle.verify("HMAC", key, signature, textEncoder.encode(rawBody));
+}
+
+/** Plane sends `previous_attributes` as an object or as a JSON string such as "{}". */
+function parsePreviousAttributes(previousAttributes) {
+  if (typeof previousAttributes !== "string") return previousAttributes;
+  try {
+    return JSON.parse(previousAttributes);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // Unreadable means no state change can be proved, which is ignored.
+    return null;
+  }
+}
+
+/**
+ * Decides what a webhook delivery asks for.
+ *
+ * @param payload Parsed body of the delivery.
+ * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, githubSyncUserId}`
+ * @returns `{repo, inputs}` for the workflow to start, or `{ignore: reason}`.
+ */
+export function decideDispatch(payload, config) {
+  if (payload.event !== STATE_CHANGE_EVENT) {
+    return { ignore: `event is not ${STATE_CHANGE_EVENT}` };
+  }
+  const previousAttributes = parsePreviousAttributes(payload.previous_attributes);
+  if (!previousAttributes || !Object.hasOwn(previousAttributes, "state_id")) {
+    return { ignore: "the state did not change" };
+  }
+  const workItem = payload.data;
+  if (workItem?.external_source !== SYNCED_EXTERNAL_SOURCE) {
+    return { ignore: "the work item is not synced from GitHub" };
+  }
+  const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem.external_id ?? "");
+  if (!match) {
+    return { ignore: `external_id is not an issue of ${ORGANIZATION}` };
+  }
+  const [, repo, , issueNumber] = match;
+  if (!Object.hasOwn(config.repos, repo)) {
+    return { ignore: "the repository is not enabled in REPOS" };
+  }
+  if (config.repos[repo] !== workItem.project_id) {
+    return { ignore: "the work item is not in the project of its repository" };
+  }
+  // The GitHub to Plane sync writes with this account: sending its changes
+  // back would be an echo.
+  if (workItem.updated_by_id === config.githubSyncUserId) {
+    return { ignore: "the change was written by GitHub Sync" };
+  }
+  return {
+    repo,
+    inputs: {
+      work_item_id: String(workItem.id),
+      issue_number: issueNumber,
+      plane_user_id: String(workItem.updated_by_id ?? ""),
+    },
+  };
+}
+
+function bytesToBase64Url(bytes) {
+  const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+  return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+}
+
+function jsonToBase64Url(value) {
+  return bytesToBase64Url(textEncoder.encode(JSON.stringify(value)));
+}
+
+/** Encodes one DER element: its tag, the length of its content and the content. */
+function derElement(tag, content) {
+  const lengthBytes = [];
+  if (content.length < DER_LONG_FORM_THRESHOLD) {
+    lengthBytes.push(content.length);
+  } else {
+    for (let rest = content.length; rest > 0; rest >>= BITS_PER_BYTE) {
+      lengthBytes.unshift(rest & BYTE_MASK);
+    }
+    lengthBytes.unshift(DER_LONG_FORM_THRESHOLD | lengthBytes.length);
+  }
+  return new Uint8Array([tag, ...lengthBytes, ...content]);
+}
+
+/**
+ * GitHub hands out App keys as PKCS#1 ("BEGIN RSA PRIVATE KEY") and Web Crypto
+ * only imports PKCS#8, so the key is wrapped here and the .pem can be pasted as is.
+ */
+function pkcs1PemToPkcs8(pemPkcs1) {
+  const base64 = pemPkcs1.replace(/-----[^-]+-----/g, "").replace(/\s/g, "");
+  const pkcs1 = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+  return derElement(DER_SEQUENCE_TAG, [
+    ...PKCS8_RSA_PREFIX,
+    ...derElement(DER_OCTET_STRING_TAG, pkcs1),
+  ]);
+}
+
+/** Returns a signed JWT that authenticates as the GitHub App `appId`. */
+export async function githubAppJwt(appId, pemPkcs1) {
+  const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pkcs1PemToPkcs8(pemPkcs1),
+    algorithm,
+    false,
+    ["sign"],
+  );
+  const nowSeconds = Math.floor(Date.now() / MILLISECONDS_PER_SECOND);
+  const issuedAt = nowSeconds - JWT_BACKDATE_SECONDS;
+  const unsigned = [
+    jsonToBase64Url({ alg: "RS256", typ: "JWT" }),
+    jsonToBase64Url({ iss: appId, iat: issuedAt, exp: issuedAt + JWT_LIFETIME_SECONDS }),
+  ].join(".");
+  const signature = await crypto.subtle.sign(algorithm, key, textEncoder.encode(unsigned));
+  return `${unsigned}.${bytesToBase64Url(new Uint8Array(signature))}`;
+}
+
+/** Calls GitHub's API and returns the response, or throws with its status and text. */
+async function callGitHub(fetchFn, method, path, token, body) {
+  const response = await fetchFn(`${GITHUB_API_URL}${path}`, {
+    method,
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "User-Agent": USER_AGENT,
+      "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const text = (await response.text()).slice(0, MAX_ERROR_TEXT_LENGTH);
+    throw new Error(`GitHub answered ${response.status} to ${method} ${path}: ${text}`);
+  }
+  return response;
+}
+
+/**
+ * Starts the sync workflow of `repo` ("owner/name") with `inputs`, as the GitHub App
+ * described by `env.GITHUB_APP_ID` and `env.GITHUB_APP_PRIVATE_KEY`.
+ * Throws with GitHub's status and text if any of the calls is refused.
+ */
+export async function dispatch(repo, inputs, env, fetchFn) {
+  const appToken = await githubAppJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
+  const installationResponse = await callGitHub(
+    fetchFn, "GET", `/repos/${repo}/installation`, appToken,
+  );
+  const { id: installationId } = await installationResponse.json();
+
+  const repositoryName = repo.split("/")[1];
+  const tokenResponse = await callGitHub(
+    fetchFn, "POST", `/app/installations/${installationId}/access_tokens`, appToken,
+    { repositories: [repositoryName], permissions: { actions: "write" } },
+  );
+  const { token: installationToken } = await tokenResponse.json();
+
+  await callGitHub(
+    fetchFn, "POST", `/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
+    installationToken, { ref: WORKFLOW_REF, inputs },
+  );
+}
