@@ -1238,14 +1238,15 @@ jobs:
                 changes=(-f state=closed -f state_reason=not_planned)
                 what_happened="Closed"
               fi ;;
-            backlog|unstarted|started)
+            "")
+              echo "::error::Plane did not return the state of ${plane_key}."
+              exit 1 ;;
+            *)
+              # Every other group (backlog, unstarted, started, triage...) is open work.
               if [ "$issue_state" = "closed" ]; then
                 changes=(-f state=open -f state_reason=reopened)
                 what_happened="Reopened"
               fi ;;
-            *)
-              echo "::error::The state of ${plane_key} is in the group '${state_group}', which this job does not know."
-              exit 1 ;;
           esac
 
           if [ "${#changes[@]}" -eq 0 ]; then
