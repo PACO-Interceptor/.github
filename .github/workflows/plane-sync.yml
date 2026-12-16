@@ -17,6 +17,9 @@ name: Sync issues with Plane
 # - Comment of a person on an issue, created, edited or deleted: it does the same
 #   in the work item (assignees, edits, labels, fields and comments are the third
 #   job).
+# - Pull request opened, edited, reviewed, closed or merged: it keeps a link to
+#   it, with its state, in the work item of every issue it references (fourth
+#   job).
 on:
   workflow_call:
     secrets:
@@ -696,3 +699,195 @@ jobs:
             --data "$(jq -n --argjson assignees "$wanted" '{assignees: $assignees}')" \
             "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
           echo "'${CHANGED_LOGIN}' ${change} ${external_id} in Plane."
+
+  pull-requests:
+    # A pull request from a fork gets no secrets, so its run could only fail.
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'pull_request_review') &&
+      github.event.pull_request.user.type != 'Bot' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One queue per repository: a pull request touches several work items and
+    # several pull requests the same one, and the group has to be known before
+    # the run has read which.
+    concurrency:
+      group: plane-pr-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Copy the state of the pull request to the Plane work items
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPOSITORY_OWNER: ${{ github.repository_owner }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+
+          # Same function as in the state job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "$http_status" = "404" ] && [ "${ALLOW_NOT_FOUND:-}" = "1" ]; then
+              echo '{}'
+              rm -f "$body_file"
+              return 0
+            fi
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # What GitHub has now decides, not the event: a waiting run may start
+          # after newer events.
+          pull_request_query='query($owner: String!, $name: String!, $number: Int!) {
+            repository(owner: $owner, name: $name) {
+              pullRequest(number: $number) {
+                isDraft state merged body url
+                closingIssuesReferences(first: 50) { nodes { number state repository { nameWithOwner } } }
+                latestOpinionatedReviews(first: 50) { nodes { author { login } state } }
+                reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } } } }
+              }
+            }
+          }'
+          pull_request=$(gh api graphql -f query="$pull_request_query" \
+            -f owner="${GH_REPO%/*}" -f name="${GH_REPO#*/}" -F number="$PR_NUMBER" \
+            | jq -c '.data.repository.pullRequest')
+          pull_request_url=$(jq -r '.url' <<<"$pull_request")
+
+          # `reviewDecision` is not used: it is null without branch protection.
+          # A reviewer who asked for changes stops counting once asked again.
+          pull_request_state_filter='
+            [.reviewRequests.nodes[].requestedReviewer | select(. != null) | .login // empty] as $asked_again
+            | if .merged then "merged"
+              elif .state == "CLOSED" then "closed"
+              elif .isDraft then "draft"
+              elif any(.latestOpinionatedReviews.nodes[];
+                       .state == "CHANGES_REQUESTED"
+                       and ((.author.login // "") as $reviewer | $asked_again | index([$reviewer]) == null))
+              then "changes requested"
+              else "in review" end'
+          pull_request_state=$(jq -r "$pull_request_state_filter" <<<"$pull_request")
+
+          # Prints, as owner/repo#N, the issues of this organization that the
+          # given description references. Same expression as in
+          # pr-requires-issue.yml; HTML comments come from the template.
+          issues_referenced_in() {
+            local reference repository owner
+            printf '%s' "$1" | perl -0pe 's/<!--.*?-->//gs' \
+              | { grep -o -i -E '\b(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?):? +([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+' || true; } \
+              | { grep -o -E '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+$' || true; } \
+              | while IFS= read -r reference; do
+                  repository="${reference%#*}"
+                  repository="${repository:-$GH_REPO}"
+                  owner="${repository%%/*}"
+                  if [ "${owner,,}" != "${REPOSITORY_OWNER,,}" ]; then continue; fi
+                  # external_id has the repository as GitHub writes it, so the
+                  # casing typed in the description is not kept where it is known.
+                  if [ "${repository,,}" = "${GH_REPO,,}" ]; then repository="$GH_REPO"; fi
+                  echo "${REPOSITORY_OWNER}/${repository#*/}#${reference##*#}"
+                done
+          }
+
+          # `closingIssuesReferences` adds the issues linked from the sidebar;
+          # it never has the ones referenced with "Refs".
+          closing_issues=$(jq -r --arg owner "$REPOSITORY_OWNER" '
+            .closingIssuesReferences.nodes[] | select(. != null)
+            | select((.repository.nameWithOwner | split("/")[0] | ascii_downcase) == ($owner | ascii_downcase))
+            | "\(.repository.nameWithOwner)#\(.number)"' <<<"$pull_request")
+          described_issues=$(issues_referenced_in "$(jq -r '.body // ""' <<<"$pull_request")")
+          referenced_issues=$(printf '%s\n%s\n' "$closing_issues" "$described_issues" \
+            | awk 'NF && !seen[tolower($0)]++')
+
+          if [ -z "$referenced_issues" ]; then
+            echo "::notice::The pull request references no issue of ${REPOSITORY_OWNER}: nothing is changed."
+            exit 0
+          fi
+
+          # A wrong workspace slug or project id also answers 404, so the project
+          # is read first: after that, a 404 on a lookup means "no work item".
+          plane "${plane_project_url}/" > /dev/null
+
+          # Prints the work item of the issue owner/repo#N, or nothing.
+          find_work_item() {
+            local found
+            found=$(ALLOW_NOT_FOUND=1 plane --get \
+              --data-urlencode "external_id=$1" \
+              --data-urlencode "external_source=github" \
+              "${plane_project_url}/work-items/")
+            jq -c '
+              (if type == "array" then .[0]
+               elif has("results") then .results[0]
+               else . end)
+              | select(type == "object" and .id != null)' <<<"$found"
+          }
+
+          # A limit so that a wrong "next page" answer cannot use up the quota.
+          max_link_pages=10
+
+          # Prints the links of a work item as one JSON array.
+          list_links() {
+            local cursor="" links='[]' page query page_number
+            for ((page_number = 1; page_number <= max_link_pages; page_number++)); do
+              query=(--data-urlencode "per_page=100")
+              if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+              page=$(plane --get "${query[@]}" "${plane_project_url}/work-items/$1/links/")
+              links=$(jq -c --argjson links "$links" '$links + (if type == "array" then . else .results end)' <<<"$page")
+              cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+              if [ -z "$cursor" ]; then break; fi
+            done
+            echo "$links"
+          }
+
+          # The state of each pull request is stored in the title of its link:
+          # the token of this run cannot read the pull requests of other
+          # repositories, but the work item has all their links.
+          pull_request_title_prefix="GitHub PR "
+          link_title="${pull_request_title_prefix}${GH_REPO}#${PR_NUMBER}: ${pull_request_state}"
+
+          for issue in $referenced_issues; do
+            work_item=$(find_work_item "$issue")
+            if [ -z "$work_item" ]; then
+              echo "::notice::No Plane work item has external_id ${issue}: nothing is changed for it."
+              continue
+            fi
+            work_item_id=$(jq -r '.id' <<<"$work_item")
+            links_url="${plane_project_url}/work-items/${work_item_id}/links/"
+
+            links=$(list_links "$work_item_id")
+            link_id=$(jq -r --arg url "$pull_request_url" 'map(select(.url == $url)) | .[0].id // empty' <<<"$links")
+            link_payload=$(jq -n --arg url "$pull_request_url" --arg title "$link_title" '{url: $url, title: $title}')
+            if [ -z "$link_id" ]; then
+              plane --request POST --data "$link_payload" "$links_url" > /dev/null
+              echo "Linked the pull request to ${issue} (${pull_request_state})."
+            elif ! jq -e --arg id "$link_id" --arg title "$link_title" 'any(.[]; .id == $id and .title == $title)' <<<"$links" > /dev/null; then
+              plane --request PATCH --data "$link_payload" "${links_url}${link_id}/" > /dev/null
+              echo "Updated the link of the pull request in ${issue} (${pull_request_state})."
+            fi
+          done
