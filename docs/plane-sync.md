@@ -171,28 +171,45 @@ is notified; without a name if the display name of that person in Plane is not a
 GitHub login). When the issue already matches, nothing is done and there is no
 comment.
 
-Nothing else travels from Plane to GitHub: not the title, text, assignees,
-labels, priority, dates or comments. Creating a work item in Plane does not
-create an issue.
+Changing the title, the assignees or the labels of the work item changes them in
+the issue, without a comment on it:
+
+| Changed in Plane | Issue on GitHub |
+|---|---|
+| Title | Gets the title the work item has now |
+| A person assigned or unassigned | That person is assigned or unassigned; whoever is only assigned on GitHub stays. Someone whose display name in Plane is not a GitHub login is skipped, with a warning in the log |
+| A label added | That label is added; if the repository lacks it, it is created with its colour in Plane |
+| A label removed | That label is removed; the ones that are only on GitHub stay |
+
+Nothing else travels from Plane to GitHub: not the text, priority, dates or
+comments, nor renaming or recolouring a label in Plane. Creating a work item in
+Plane does not create an issue.
 
 How it works:
 
 1. Plane sends a webhook to a Cloudflare Worker ([`plane-webhook/`](../plane-webhook/)).
-2. The Worker checks Plane's signature and ignores everything that is not a state
-   change of a synced work item of an enabled repository, and everything written
-   by the account `GitHub Sync`. For the rest, it starts `plane-sync.yml` in the
-   repository of the issue with `workflow_dispatch`, as a GitHub App whose only
-   write permission is Actions.
+2. The Worker checks Plane's signature and ignores everything that is not a
+   change of the state, title, assignees or labels of a synced work item of an
+   enabled repository, and everything written by the account `GitHub Sync`. For
+   the rest, it starts `plane-sync.yml` in the repository of the issue with
+   `workflow_dispatch`, as a GitHub App whose only write permission is Actions.
+   If the title, assignees or labels changed, the input `previous_values` says
+   which of them and which people or labels the work item had before.
 3. That run calls the reusable workflow, which checks that the work item belongs
-   to that issue, reads its **current** state in Plane and closes or reopens the
-   issue with the token of the run. The logs stay in the private repository.
+   to that issue, reads what it has **now** in Plane and changes the issue with
+   the token of the run: one job closes or reopens it, when the state changed,
+   and another one copies the fields. The logs stay in the private repository.
 
-Because the run reads the current state and does not trust the event:
+Because the run reads the current values:
 
-- Deliveries that arrive twice or out of order, and runs started by hand, end in
-  the same result.
-- Each issue has its own queue, and of several changes within seconds the last
-  one is applied.
+- Deliveries that arrive twice and runs started by hand end in the same result.
+- Each issue has one queue for its state, where GitHub keeps only the newest
+  waiting run: of several state changes within seconds the last one is applied,
+  which is enough because that run reads the current state.
+- Each issue has another queue for its fields (`queue: max`), where no waiting
+  run is replaced. A run only adds or removes the people and labels that differ
+  between its previous values and the current ones, so a cancelled run would
+  lose its change.
 - There is no loop: what a run does with its token starts no workflows, and the
   Worker drops what `GitHub Sync` writes in Plane.
 - If the issue and the work item are changed at about the same time, one on each
@@ -236,6 +253,10 @@ on:
         description: Id of the Plane user who moved it
         type: string
         required: false
+      previous_values:
+        description: Plane values before the change, as JSON
+        type: string
+        required: false
   issues:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, field_added, field_removed]
   issue_comment:
@@ -254,6 +275,7 @@ jobs:
       work_item_id: ${{ inputs.work_item_id }}
       issue_number: ${{ inputs.issue_number }}
       plane_user_id: ${{ inputs.plane_user_id }}
+      previous_values: ${{ inputs.previous_values }}
     secrets: inherit
 ```
 
@@ -340,7 +362,7 @@ the run of an opened issue whose log already says `Created ...`: finish that
 work item as described in [If a step fails](#if-a-step-fails), without
 re-running it.
 
-### A work item moved in Plane does not close or reopen its issue
+### A change in Plane does not reach its issue
 
 First look at the Actions tab of the repository of the issue. If there is a
 failed run, the problem is in the workflow and the causes above apply. If there
@@ -360,6 +382,11 @@ settings.
   one in the App and paste it as `GITHUB_APP_PRIVATE_KEY`); the workflow of the
   repository has no `workflow_dispatch` or is disabled (422 or 403: compare it
   with the caller in [Set up](#set-up-each-repository) and enable it).
+- **The caller does not declare `previous_values`**: closing and reopening work,
+  but for a change of title, assignees or labels GitHub refuses the dispatch
+  (422) and the Worker answers 502, so Plane ends up disabling the webhook, for
+  state changes too. Every enabled repository needs the input of the caller in
+  [Set up](#set-up-each-repository) before the Worker that sends it is deployed.
 - **The Worker answers 500 to every delivery**: check that its variable `REPOS`
   is valid JSON (double quotes, no trailing comma). Plane retries these too and
   ends up disabling the webhook. Fix the variable in Cloudflare, deploy it and
@@ -405,8 +432,19 @@ To check each half on its own:
   link change, states, state change, comment); one more to create In Review, and
   one more for every further page of 100 links, up to 10 pages. A pull request
   that references no issue uses none.
-- A run started from Plane uses four requests (members, project, work item,
-  states), whether it changes the issue or not.
+- A run started by a state change in Plane uses four requests (members, project,
+  work item, states), whether it changes the issue or not. A run started by a
+  change of title, assignees or labels uses three (work item, members, labels;
+  one more for every further page of 100 labels, up to 10 pages), and both add
+  up when the state changes in the same delivery.
+- A label added in Plane is created in the repository of the issue if it is
+  missing there, so when several repositories share a Plane project, each one
+  gets the labels used on its own issues. A label or a member that is no longer
+  in the Plane project when the run starts cannot be matched by name and is
+  skipped, with a warning in the log.
+- A failed run of a change of title, assignees or labels mentions nobody, unless
+  the state changed in the same delivery: who made the change is only looked up
+  by the state job.
 - Any state change of a synced work item counts, also one made by an automation
   of Plane: an automation that closes work items closes their issues too.
 - Unlinking an issue from the sidebar of a pull request fires no event, and
