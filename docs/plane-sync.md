@@ -209,7 +209,7 @@ create a duplicate: Plane's behaviour for it is not documented.
 ## If it stops working
 
 When a job fails, the workflow opens an issue with the label `plane-sync-failure`
-in the repository where it failed, or comments the one that is already open. It
+in the repository where it failed, or comments on the one that is already open. It
 links the failed run and mentions whoever triggered it, unless it was a bot. The
 log of the run has the error. The usual causes:
 

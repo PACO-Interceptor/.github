@@ -21,7 +21,7 @@ name: Sync issues with Plane
 #   it, with its state, in the work item of every issue it references, and moves
 #   that work item between To do, In Progress and In Review (fourth job).
 # - A job above failed: it opens an issue with the label `plane-sync-failure` in
-#   the calling repository, or comments the one that is already open (last job).
+#   the calling repository, or comments on the one that is already open (last job).
 on:
   workflow_call:
     secrets:
