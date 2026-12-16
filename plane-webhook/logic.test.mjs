@@ -101,13 +101,55 @@ describe("decideDispatch", () => {
     assert.deepEqual(decideDispatch(payload, config), expectedDispatch);
   });
 
+  it("sends no previous_values when only the state changed", () => {
+    // Callers that do not declare that input yet must keep closing and reopening.
+    const { inputs } = decideDispatch(payloadWith(), config);
+    assert.equal(Object.hasOwn(inputs, "previous_values"), false);
+  });
+
+  const PREVIOUS_ID = "00000000-0000-4000-8000-000000000001";
+  const OTHER_PREVIOUS_ID = "00000000-0000-4000-8000-000000000002";
+  // The keys are the ones of real deliveries; titles and ids are made up.
+  const fieldCases = [
+    ["a new title", { name: "old title" }, { name: true }],
+    ["someone assigned", { assignee_ids: [] }, { assignees: [] }],
+    ["someone unassigned", { assignee_ids: [PREVIOUS_ID] }, { assignees: [PREVIOUS_ID] }],
+    ["a label added", { label_ids: [] }, { labels: [] }],
+    ["a label removed", { label_ids: [PREVIOUS_ID, OTHER_PREVIOUS_ID] }, { labels: [PREVIOUS_ID, OTHER_PREVIOUS_ID] }],
+    ["previous labels given as objects", { label_ids: [{ id: PREVIOUS_ID }] }, { labels: [PREVIOUS_ID] }],
+    ["previous_attributes as a JSON string", '{"label_ids": []}', { labels: [] }],
+    ["a state and a label at once", { state_id: "old-state", label_ids: [] }, { state: true, labels: [] }],
+  ];
+  for (const [name, previousAttributes, expectedPreviousValues] of fieldCases) {
+    it(`dispatches ${name} with what changed in previous_values`, () => {
+      const decision = decideDispatch(
+        payloadWith({ previous_attributes: previousAttributes }),
+        config,
+      );
+      assert.equal(decision.repo, REPO);
+      const { previous_values: previousValues, ...otherInputs } = decision.inputs;
+      assert.deepEqual(otherInputs, expectedDispatch.inputs);
+      // Workflow inputs are text.
+      assert.equal(typeof previousValues, "string");
+      assert.deepEqual(JSON.parse(previousValues), expectedPreviousValues);
+    });
+  }
+
+  it("ignores a synced field written by GitHub Sync", () => {
+    const payload = payloadWith({
+      previous_attributes: { label_ids: [] },
+      data: { updated_by_id: "sync-user" },
+    });
+    assert.match(decideDispatch(payload, config).ignore, /GitHub Sync/);
+  });
+
   const ignoredCases = [
     ["another event", { event: "workitem.created" }, /event/],
     ["no previous_attributes", { previous_attributes: undefined }, /state/],
     ["null previous_attributes", { previous_attributes: null }, /state/],
     ["an empty previous_attributes string", { previous_attributes: "{}" }, /state/],
     ["an unreadable previous_attributes string", { previous_attributes: "{" }, /state/],
-    ["a change of another field", { previous_attributes: { name: "old" } }, /state/],
+    ["a change of another field", { previous_attributes: { priority: "none" } }, /state/],
     ["a work item from elsewhere", { data: { external_source: null } }, /not synced/],
     ["no external_id", { data: { external_id: null } }, /external_id/],
     ["an external_id without number", { data: { external_id: REPO } }, /external_id/],
