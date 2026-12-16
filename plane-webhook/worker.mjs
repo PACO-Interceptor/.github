@@ -1,0 +1,52 @@
+// Cloudflare Worker that receives Plane's webhook and, when a person moved the
+// work item of a GitHub issue to another state, starts the sync workflow in the
+// repository of that issue. It never touches the issue itself: the workflow does,
+// with its own token.
+//
+// Environment: secrets PLANE_WEBHOOK_SECRET and GITHUB_APP_PRIVATE_KEY; variables
+// GITHUB_APP_ID, GITHUB_SYNC_USER_ID and REPOS ({"<owner>/<repo>": "<Plane project id>"}).
+import { decideDispatch, dispatch, verifySignature } from "./logic.mjs";
+
+const SIGNATURE_HEADER = "X-Plane-Signature";
+const STATUS_OK = 200;
+const STATUS_ACCEPTED = 202;
+const STATUS_UNAUTHORIZED = 401;
+const STATUS_METHOD_NOT_ALLOWED = 405;
+const STATUS_BAD_GATEWAY = 502;
+
+export default {
+  async fetch(request, env) {
+    if (request.method !== "POST") {
+      return new Response("Only POST is accepted", {
+        status: STATUS_METHOD_NOT_ALLOWED,
+        headers: { Allow: "POST" },
+      });
+    }
+
+    // Read once: the signature is over the exact text Plane sent.
+    const rawBody = await request.text();
+    const signature = request.headers.get(SIGNATURE_HEADER);
+    if (!(await verifySignature(rawBody, signature, env.PLANE_WEBHOOK_SECRET))) {
+      return new Response("Invalid signature", { status: STATUS_UNAUTHORIZED });
+    }
+
+    const decision = decideDispatch(JSON.parse(rawBody), {
+      repos: JSON.parse(env.REPOS),
+      githubSyncUserId: env.GITHUB_SYNC_USER_ID,
+    });
+    if (decision.ignore) {
+      return new Response(`Ignored: ${decision.ignore}`, { status: STATUS_OK });
+    }
+
+    try {
+      // Wrapped: in Workers, `fetch` called with another `this` throws.
+      await dispatch(decision.repo, decision.inputs, env, (...args) => fetch(...args));
+    } catch (error) {
+      // 502 makes Plane retry, which covers a passing failure; repeating a
+      // dispatch is harmless because the workflow reads the current state.
+      console.error(`Could not start the workflow of ${decision.repo}: ${error.message}`);
+      return new Response("Could not start the workflow", { status: STATUS_BAD_GATEWAY });
+    }
+    return new Response("Workflow started", { status: STATUS_ACCEPTED });
+  },
+};

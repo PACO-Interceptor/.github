@@ -1,0 +1,73 @@
+// End to end through the Worker's handler, with GitHub's API faked.
+import assert from "node:assert/strict";
+import { createHmac, generateKeyPairSync } from "node:crypto";
+import { describe, it } from "node:test";
+
+import worker from "./worker.mjs";
+
+const TEST_KEY_BITS = 2048;
+const { privateKey: privateKeyPem } = generateKeyPairSync("rsa", {
+  modulusLength: TEST_KEY_BITS,
+  privateKeyEncoding: { type: "pkcs1", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+
+const env = {
+  PLANE_WEBHOOK_SECRET: "test-webhook-secret",
+  GITHUB_APP_ID: "12345",
+  GITHUB_APP_PRIVATE_KEY: privateKeyPem,
+  GITHUB_SYNC_USER_ID: "sync-user",
+  REPOS: JSON.stringify({ "PACO-Interceptor/example-repository": "project-1" }),
+};
+
+function signedStateChange() {
+  const body = JSON.stringify({
+    event: "workitem.updated",
+    previous_attributes: { state_id: "old-state" },
+    data: {
+      id: "work-item-1",
+      project_id: "project-1",
+      external_source: "github",
+      external_id: "PACO-Interceptor/example-repository#7",
+      updated_by_id: "a-person",
+    },
+  });
+  const signature = createHmac("sha256", env.PLANE_WEBHOOK_SECRET)
+    .update(body)
+    .digest("hex");
+  return new Request("https://worker.example", {
+    method: "POST",
+    headers: { "X-Plane-Signature": signature },
+    body,
+  });
+}
+
+/** Replaces the global fetch with one that gives `responses` in order. */
+function fakeGitHub(context, responses) {
+  return context.mock.method(globalThis, "fetch", async () => responses.shift());
+}
+
+describe("worker", () => {
+  it("answers 202 after starting the workflow", async (context) => {
+    const githubFetch = fakeGitHub(context, [
+      Response.json({ id: 99 }),
+      Response.json({ token: "installation-token" }, { status: 201 }),
+      new Response(null, { status: 204 }),
+    ]);
+
+    const response = await worker.fetch(signedStateChange(), env);
+
+    assert.equal(response.status, 202);
+    assert.equal(githubFetch.mock.callCount(), 3);
+  });
+
+  it("answers 502 and logs the reason when the workflow cannot be started", async (context) => {
+    fakeGitHub(context, [new Response('{"message":"Not Found"}', { status: 404 })]);
+    const errorLog = context.mock.method(console, "error", () => {});
+
+    const response = await worker.fetch(signedStateChange(), env);
+
+    assert.equal(response.status, 502);
+    assert.match(String(errorLog.mock.calls[0].arguments.join(" ")), /404.*Not Found/);
+  });
+});
