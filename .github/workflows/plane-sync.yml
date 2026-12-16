@@ -18,8 +18,8 @@ name: Sync issues with Plane
 #   in the work item (assignees, edits, labels, fields and comments are the third
 #   job).
 # - Pull request opened, edited, reviewed, closed or merged: it keeps a link to
-#   it, with its state, in the work item of every issue it references (fourth
-#   job).
+#   it, with its state, in the work item of every issue it references, and moves
+#   that work item between To do, In Progress and In Review (fourth job).
 on:
   workflow_call:
     secrets:
@@ -728,6 +728,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           # A failure inside a function called in $(...) must stop the script.
@@ -871,6 +872,120 @@ jobs:
           pull_request_title_prefix="GitHub PR "
           link_title="${pull_request_title_prefix}${GH_REPO}#${PR_NUMBER}: ${pull_request_state}"
 
+          review_state_name="In Review"
+          review_state_color="#8B5CF6"
+
+          # From the links of a work item and whether it has assignees, prints
+          # where its pull requests put it. Only links of pull requests count.
+          work_item_target_filter='
+            [.[] | (.title // "") | select(startswith($title_prefix)) | split(": ") | last
+             | select(. == "draft" or . == "changes requested" or . == "in review")] as $open_states
+            | if ($open_states | length) == 0 then (if $has_assignees then "in progress" else "to do" end)
+              elif all($open_states[]; . == "in review") then "in review"
+              else "in progress" end'
+
+          # Prints the state {id, name} for "to do", "in progress" or "in review"
+          # out of the given list of states, or nothing. The review state is the
+          # one of the group `started` with "review" in its name.
+          pick_state() {
+            jq -c --arg target "$2" '
+              def is_review: .name | test("review"; "i");
+              (.results // .)
+              | map(select(
+                  if $target == "to do" then .group == "unstarted"
+                  elif $target == "in review" then .group == "started" and is_review
+                  else .group == "started" and (is_review | not) end))
+              | sort_by([(.default // false | not), (.sequence // 0)]) | .[0] // empty
+              | {id, name}' <<<"$1"
+          }
+
+          # Same, creating the review state when the project lacks it.
+          find_target_state() {
+            local state
+            state=$(pick_state "$1" "$2")
+            if [ -z "$state" ] && [ "$2" = "in review" ]; then
+              if state=$(plane --request POST --data "$(jq -n --arg name "$review_state_name" --arg color "$review_state_color" '{name: $name, group: "started", color: $color}')" "${plane_project_url}/states/"); then
+                state=$(jq -c 'select(.id != null) | {id, name}' <<<"$state")
+              else
+                # The run of another repository may have created it just now.
+                state=$(pick_state "$(plane "${plane_project_url}/states/")" "$2")
+              fi
+            fi
+            if [ -z "$state" ]; then
+              echo "::error::The Plane project has no state for '$2'." >&2
+              return 1
+            fi
+            echo "$state"
+          }
+
+          # Moves the work item of an issue to the state its pull request links
+          # give. Arguments: issue as owner/repo#N, work item, its links as they
+          # are now, and the reason for the comment.
+          move_work_item() {
+            local issue="$1" work_item="$2" links="$3" reason="$4"
+            local work_item_id current_state_id states current_group issue_state
+            local has_assignees target target_state target_id target_name comment_payload
+            work_item_id=$(jq -r '.id' <<<"$work_item")
+            current_state_id=$(jq -r '.state | if type == "object" then .id else . end' <<<"$work_item")
+
+            # A closed issue belongs to the state job. Only issues of this
+            # repository can be read; for the others the group below decides.
+            if [ "${issue%#*}" = "$GH_REPO" ]; then
+              issue_state=$(gh api "repos/${GH_REPO}/issues/${issue##*#}" --jq '.state')
+              if [ "$issue_state" = "closed" ]; then
+                echo "${issue} is closed: its state is left alone."
+                return 0
+              fi
+            fi
+
+            states=$(plane "${plane_project_url}/states/")
+            current_group=$(jq -r --arg id "$current_state_id" '(.results // .) | map(select(.id == $id)) | .[0].group // empty' <<<"$states")
+            if [ "$current_group" = "completed" ] || [ "$current_group" = "cancelled" ]; then
+              echo "${issue} is in group '${current_group}': its state is left alone."
+              return 0
+            fi
+
+            if ! jq -e '.assignees | type == "array"' <<<"$work_item" > /dev/null; then
+              echo "::error::Plane did not return the assignees of the work item."
+              return 1
+            fi
+            has_assignees=$(jq '.assignees | length > 0' <<<"$work_item")
+            target=$(jq -r --arg title_prefix "$pull_request_title_prefix" --argjson has_assignees "$has_assignees" "$work_item_target_filter" <<<"$links")
+            target_state=$(find_target_state "$states" "$target")
+            target_id=$(jq -r '.id' <<<"$target_state")
+            target_name=$(jq -r '.name' <<<"$target_state")
+
+            if [ "$target_id" = "$current_state_id" ]; then
+              echo "${issue} is already in '${target_name}'."
+              return 0
+            fi
+
+            plane --request PATCH \
+              --data "$(jq -n --arg state "$target_id" '{state: $state}')" \
+              "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+            echo "Moved ${issue} to '${target_name}'."
+
+            comment_payload=$(jq -n \
+              --arg reason "$reason" --arg state "$target_name" \
+              --arg external_id "${issue}/pr/${RUN_ID}/${PR_NUMBER}" \
+              '{
+                comment_html: ("<p>State changed to <b>" + ($state | @html) + "</b> because " + ($reason | @html) + " on GitHub.</p>"),
+                access: "INTERNAL",
+                external_source: "github",
+                external_id: $external_id
+              }')
+            plane --request POST --data "$comment_payload" \
+              "${plane_project_url}/work-items/${work_item_id}/comments/" > /dev/null
+          }
+
+          case "$pull_request_state" in
+            draft) what_happened="is a draft" ;;
+            "changes requested") what_happened="has changes requested" ;;
+            "in review") what_happened="is ready for review" ;;
+            merged) what_happened="was merged" ;;
+            closed) what_happened="was closed without merging" ;;
+          esac
+
           for issue in $referenced_issues; do
             work_item=$(find_work_item "$issue")
             if [ -z "$work_item" ]; then
@@ -890,4 +1005,13 @@ jobs:
               plane --request PATCH --data "$link_payload" "${links_url}${link_id}/" > /dev/null
               echo "Updated the link of the pull request in ${issue} (${pull_request_state})."
             fi
+
+            # The merge closes these issues and the state job moves them to Done.
+            if [ "$pull_request_state" = "merged" ] && grep -qixF -- "$issue" <<<"$closing_issues"; then
+              echo "${issue} is closed by this merge: its state is left to the state job."
+              continue
+            fi
+            # The links as they are now, without reading them again.
+            links=$(jq -c --argjson link "$link_payload" 'map(select(.url != $link.url)) + [$link]' <<<"$links")
+            move_work_item "$issue" "$work_item" "$links" "pull request ${GH_REPO}#${PR_NUMBER} ${what_happened}"
           done
