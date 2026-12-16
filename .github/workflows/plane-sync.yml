@@ -1292,7 +1292,61 @@ jobs:
       queue: max
     permissions:
       issues: write
+    outputs:
+      actor_login: ${{ steps.actor.outputs.actor_login }}
     steps:
+      # A step of its own and the first one, so that a failure of the next one
+      # can still mention who changed the work item.
+      - name: Find the GitHub login of who changed the work item
+        id: actor
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          PLANE_USER_ID: ${{ inputs.plane_user_id }}
+        run: |
+          set -euo pipefail
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # Plane accounts are matched by their display name, which must be the
+          # GitHub login, as with the assignees.
+          members=$(plane "${plane_project_url}/project-members/")
+          login=$(jq -r --arg id "$PLANE_USER_ID" '
+            [.. | objects | select(.id == $id) | .display_name // empty] | .[0] // empty' <<<"$members")
+          # A display name is free text: only something that can be a GitHub
+          # login becomes an output (a line break would inject other outputs).
+          github_login_pattern='^[A-Za-z0-9-]{1,39}$'
+          if [[ "$login" =~ $github_login_pattern ]]; then
+            echo "actor_login=${login}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No member of the Plane project with the id of the input has a GitHub login as display name."
+          fi
+
       - name: Copy the title, assignees and labels of the work item to the issue
         env:
           PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
@@ -1560,9 +1614,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          # A run started from Plane is triggered by a bot: who moved the work
-          # item is the person to mention, when the job could find out.
-          ACTOR: ${{ needs.apply-plane-state.outputs.actor_login || github.triggering_actor }}
+          # A run started from Plane is triggered by a bot: who changed the work
+          # item is the person to mention, when one of its jobs could find out.
+          ACTOR: ${{ needs.apply-plane-state.outputs.actor_login || needs.apply-plane-fields.outputs.actor_login || github.triggering_actor }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.issue_number }}

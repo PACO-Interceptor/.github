@@ -434,7 +434,8 @@ To check each half on its own:
   that references no issue uses none.
 - A run started by a state change in Plane uses four requests (members, project,
   work item, states), whether it changes the issue or not. A run started by a
-  change of title, assignees or labels uses three (work item, members, labels;
+  change of title, assignees or labels uses four (members to find who made it,
+  work item, members again, labels;
   one more for every further page of 100 labels, up to 10 pages), and both add
   up when the state changes in the same delivery.
 - A label added in Plane is created in the repository of the issue if it is
@@ -442,9 +443,6 @@ To check each half on its own:
   gets the labels used on its own issues. A label or a member that is no longer
   in the Plane project when the run starts cannot be matched by name and is
   skipped, with a warning in the log.
-- A failed run of a change of title, assignees or labels mentions nobody, unless
-  the state changed in the same delivery: who made the change is only looked up
-  by the state job.
 - Any state change of a synced work item counts, also one made by an automation
   of Plane: an automation that closes work items closes their issues too.
 - Unlinking an issue from the sidebar of a pull request fires no event, and
