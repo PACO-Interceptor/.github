@@ -278,10 +278,18 @@ file of a repository or in a message.
 2. **Worker.** The Cloudflare account (free plan) is registered with the email of
    the shared account `GitHub Sync`, so whoever can sign in as `GitHub Sync` can
    get into it and it does not depend on one person. Create a Worker from the
-   Hello World template, paste [`worker.mjs`](../plane-webhook/worker.mjs) as its
-   code, add a file `logic.mjs` next to it with the contents of
-   [`logic.mjs`](../plane-webhook/logic.mjs) and deploy. The same is done to
-   update it after either file changes here: merging does not deploy anything.
+   Hello World template. Its web editor does not find a second module, so
+   [`logic.mjs`](../plane-webhook/logic.mjs) and
+   [`worker.mjs`](../plane-webhook/worker.mjs) are pasted as a single file. From
+   the root of this repository, this writes that file as `worker.js`:
+
+   ```bash
+   { sed -E 's/^export (async function|function|const)/\1/' plane-webhook/logic.mjs; grep -v 'from "./logic.mjs"' plane-webhook/worker.mjs; } > worker.js
+   ```
+
+   Replace the whole code of the Worker with it and deploy. Opening the Worker's
+   URL must then show `Only POST is accepted`. Do the same to update it after
+   either file changes here: merging does not deploy anything.
 3. **Variables of the Worker** (its Settings, Variables and secrets):
    - `GITHUB_APP_ID`: the App ID of step 1.
    - `GITHUB_SYNC_USER_ID`: the Plane user id of `GitHub Sync`, which is the
