@@ -235,7 +235,7 @@ on:
       plane_user_id:
         description: Id of the Plane user who moved it
         type: string
-        required: true
+        required: false
   issues:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, field_added, field_removed]
   issue_comment:
@@ -352,6 +352,10 @@ settings.
   one in the App and paste it as `GITHUB_APP_PRIVATE_KEY`); the workflow of the
   repository has no `workflow_dispatch` or is disabled (422 or 403: compare it
   with the caller in [Set up](#set-up-each-repository) and enable it).
+- **The Worker answers 500 to every delivery**: check that its variable `REPOS`
+  is valid JSON (double quotes, no trailing comma). Plane retries these too and
+  ends up disabling the webhook. Fix the variable in Cloudflare, deploy it and
+  enable the webhook again in Plane if it was disabled.
 - **The Worker answers 401**: `PLANE_WEBHOOK_SECRET` is not the secret of the
   webhook. A webhook that was created again has a new secret.
 - **The Worker answers 200 `Ignored: ...`**: the answer says why, for example a
