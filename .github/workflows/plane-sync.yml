@@ -731,7 +731,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           # Only set when the description was edited. Like all text of the pull
           # request, it is untrusted and never goes inside the script itself.
-          PREVIOUS_BODY: ${{ github.event.changes.body.from }}
+          PREVIOUS_BODY: ${{ github.event_name == 'pull_request' && github.event.changes.body.from || '' }}
         run: |
           set -euo pipefail
           # A failure inside a function called in $(...) must stop the script.
