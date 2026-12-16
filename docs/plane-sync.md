@@ -2,7 +2,8 @@
 
 Plane's own GitHub integration is a paid feature, so GitHub issues are sent to
 Plane, and their title, text, state, assignees, labels, priority, dates and comments
-are kept in step, by a reusable workflow that calls
+are kept in step, and pull requests move the state of the work items of their
+issues, by a reusable workflow that calls
 Plane's REST API. It costs a few seconds of Actions time per event and needs no
 machine to be switched on.
 
@@ -106,7 +107,53 @@ in order. GitHub keeps only the newest waiting run and cancels older waiting
 ones, so of several events within seconds the last one wins, even if it changes
 nothing: a close followed at once by an assignment can lose the close.
 
-Pull requests and Plane to GitHub sync are not done yet.
+### Pull requests
+
+A pull request counts for every issue it references with `Closes`, `Fixes`,
+`Resolves` or `Refs` in its description (the same references as in
+[pr-requires-issue.md](pr-requires-issue.md)) and for the issues linked to it
+from the sidebar. The issue can be in another repository of the organization, as
+long as its work item is in the same Plane project.
+
+The work item of each of those issues gets a link to the pull request, with the
+state of the pull request in its title: `GitHub PR <owner>/<repo>#<number>:`
+followed by `draft`, `in review`, `changes requested`, `merged` or `closed`. The
+state of the work item is computed from those links, so pull requests of several
+repositories count together:
+
+| Pull requests of the work item | State in Plane |
+|---|---|
+| Any open one is a draft or has changes requested | In Progress |
+| All the open ones wait for review | In Review |
+| None is open, and the work item has assignees | In Progress |
+| None is open, and the work item has no assignees | To do |
+
+A pull request has changes requested while the last review of some reviewer asks
+for them and that reviewer has not been asked to review again. What GitHub has
+when the run starts decides, not the event.
+
+A work item in Done or Cancelled is not moved, nor is that of a closed issue of
+the same repository; only the link is updated. Merging a pull request with
+`Closes` closes the issue, which moves the work item to Done as described above.
+Reopening the issue puts it in To do, and the next event of one of its pull
+requests moves it from there.
+
+Removing a reference by editing the description deletes the link to the pull
+request from that work item and computes its state again from the links left.
+
+In Review is the state of the group "started" whose name contains "review"; if
+the project has none, the workflow creates `In Review` (this needs the `Admin`
+role in the Plane project for the account that owns the API key). In Progress is
+the default state of that group or the first by order, leaving out the ones with
+"review" in their name. When the state changes, an internal comment on the work
+item says which pull request caused it.
+
+Pull requests opened by bots and pull requests from forks (which get no secrets)
+are left out. An issue without a work item is skipped, with a notice in the log.
+All the pull request runs of a repository wait in one queue and none is
+replaced.
+
+Plane to GitHub sync is not done yet.
 A change made in Plane is not sent to GitHub.
 
 ## Set up (each repository)
@@ -132,8 +179,13 @@ on:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, field_added, field_removed]
   issue_comment:
     types: [created, edited, deleted]
+  pull_request:
+    types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft, review_requested, review_request_removed]
+  pull_request_review:
+    types: [submitted, dismissed]
 permissions:
   issues: write
+  pull-requests: read
 jobs:
   plane:
     uses: PACO-Interceptor/.github/.github/workflows/plane-sync.yml@main
@@ -164,6 +216,28 @@ create a duplicate: Plane's behaviour for it is not documented.
   labels or fields one more to set them. An edit uses three (project, work item, change) and a comment three or four (project,
   work item, list of comments and, if something changes, the change; one more
   for every further page of 100 comments, up to 10 pages).
+- A pull request event uses one request to read the project and, for each issue
+  it references or has just stopped referencing, up to six (work item, links,
+  link change, states, state change, comment); one more to create In Review, and
+  one more for every further page of 100 links, up to 10 pages. A pull request
+  that references no issue uses none.
+- Unlinking an issue from the sidebar of a pull request fires no event, and
+  nothing says which issues were linked before: the link to the pull request
+  stays in the work item, and keeps counting with the state it had, until it is
+  deleted by hand in Plane. Linking an issue from the sidebar fires no event
+  either: it is picked up at the next event of the pull request.
+- A pull request with `Closes` merged into a branch that is not the default
+  one does not close its issue, and this job does not move the work item
+  either: it stays in the state it had until someone closes the issue.
+- The caller must grant `pull-requests: read`, even if it sends no pull
+  request events: the reusable workflow asks for it, and without it the whole
+  run can fail, including the jobs that sync issues.
+- A pull request only reaches work items in the Plane project of its own
+  repository. An issue of another repository that has its work item in another
+  project is skipped.
+- If a pull request run fails, its link keeps the old state until the next event
+  of that pull request. Runs of two repositories that touch the same work item
+  at the same time are not queued together.
 - An issue opened already assigned fires `opened` and `assigned` almost at once:
   the state job may run before the work item exists and then finds nothing;
   if it finds it, it is already in To do and nothing changes. Either way the
