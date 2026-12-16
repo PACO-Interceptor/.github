@@ -226,6 +226,10 @@ create a duplicate: Plane's behaviour for it is not documented.
   stays in the work item, and keeps counting with the state it had, until it is
   deleted by hand in Plane. Linking an issue from the sidebar fires no event
   either: it is picked up at the next event of the pull request.
+- The token of the run cannot see the issues of other private repositories
+  among the ones a pull request closes. A `Closes` written in the description is
+  recognised anyway, but an issue of another private repository that is only
+  linked from the sidebar is not seen at all.
 - A pull request with `Closes` merged into a branch that is not the default
   one does not close its issue, and this job does not move the work item
   either: it stays in the state it had until someone closes the issue.

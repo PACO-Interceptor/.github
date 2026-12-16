@@ -727,6 +727,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           RUN_ID: ${{ github.run_id }}
           # Only set when the description was edited. Like all text of the pull
@@ -773,7 +774,7 @@ jobs:
           pull_request_query='query($owner: String!, $name: String!, $number: Int!) {
             repository(owner: $owner, name: $name) {
               pullRequest(number: $number) {
-                isDraft state merged body url
+                isDraft state merged body url baseRefName
                 closingIssuesReferences(first: 50) { nodes { number state repository { nameWithOwner } } }
                 latestOpinionatedReviews(first: 50) { nodes { author { login } state } }
                 reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } } } }
@@ -799,13 +800,15 @@ jobs:
               else "in review" end'
           pull_request_state=$(jq -r "$pull_request_state_filter" <<<"$pull_request")
 
+          closing_keywords='close[sd]?|fix(e[sd])?|resolve[sd]?'
           # Prints, as owner/repo#N, the issues of this organization that the
-          # given description references. Same expression as in
-          # pr-requires-issue.yml; HTML comments come from the template.
+          # given description references with the given keywords (all of them
+          # by default, as in pr-requires-issue.yml). HTML comments come from
+          # the template.
           issues_referenced_in() {
-            local reference repository owner
+            local reference repository owner keywords="${2:-${closing_keywords}|refs?}"
             printf '%s' "$1" | perl -0pe 's/<!--.*?-->//gs' \
-              | { grep -o -i -E '\b(close[sd]?|fix(e[sd])?|resolve[sd]?|refs?):? +([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+' || true; } \
+              | { grep -o -i -E "\b(${keywords}):? +([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+" || true; } \
               | { grep -o -E '([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#[0-9]+$' || true; } \
               | while IFS= read -r reference; do
                   repository="${reference%#*}"
@@ -825,7 +828,17 @@ jobs:
             .closingIssuesReferences.nodes[] | select(. != null)
             | select((.repository.nameWithOwner | split("/")[0] | ascii_downcase) == ($owner | ascii_downcase))
             | "\(.repository.nameWithOwner)#\(.number)"' <<<"$pull_request")
-          described_issues=$(issues_referenced_in "$(jq -r '.body // ""' <<<"$pull_request")")
+          description=$(jq -r '.body // ""' <<<"$pull_request")
+          described_issues=$(issues_referenced_in "$description")
+
+          # With this token, `closingIssuesReferences` leaves out the issues of
+          # other private repositories, so for those the keyword decides. GitHub
+          # only closes issues from merges into the default branch.
+          if [ "$(jq -r '.baseRefName' <<<"$pull_request")" = "$DEFAULT_BRANCH" ]; then
+            closing_elsewhere=$(issues_referenced_in "$description" "$closing_keywords" \
+              | awk -v own="${GH_REPO,,}#" 'index(tolower($0), own) != 1')
+            closing_issues=$(printf '%s\n%s\n' "$closing_issues" "$closing_elsewhere")
+          fi
           referenced_issues=$(printf '%s\n%s\n' "$closing_issues" "$described_issues" \
             | awk 'NF && !seen[tolower($0)]++')
 
