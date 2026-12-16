@@ -95,9 +95,14 @@ function previousValuesOfSyncedFields(previousAttributes) {
   if (Object.hasOwn(previousAttributes, NAME_ATTRIBUTE)) previousValues.name = true;
   for (const [field, attribute] of Object.entries(ID_LIST_ATTRIBUTES)) {
     if (!Object.hasOwn(previousAttributes, attribute)) continue;
-    previousValues[field] = (previousAttributes[attribute] ?? []).map(
-      (item) => String(item?.id ?? item),
-    );
+    const previousIds = previousAttributes[attribute] ?? [];
+    // Dropped instead of throwing: a 500 is retried, and repeated ones make Plane
+    // disable the webhook, for closing and reopening too.
+    if (!Array.isArray(previousIds)) {
+      console.warn(`Ignoring ${attribute}: its previous value is not a list`);
+      continue;
+    }
+    previousValues[field] = previousIds.map((item) => String(item?.id ?? item));
   }
   return previousValues;
 }

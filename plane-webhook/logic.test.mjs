@@ -135,6 +135,35 @@ describe("decideDispatch", () => {
     });
   }
 
+  // An exception here is a 500, and repeated 500s make Plane disable the webhook,
+  // for closing and reopening too.
+  const unreadableFieldCases = [
+    ["keeps the other fields", { name: "old title", label_ids: "not-a-list" }, { name: true }],
+    ["keeps the state change", { state_id: "old-state", assignee_ids: { id: PREVIOUS_ID } }, undefined],
+  ];
+  for (const [name, previousAttributes, expectedPreviousValues] of unreadableFieldCases) {
+    it(`drops a list of ids that is not a list and ${name}`, (context) => {
+      const warning = context.mock.method(console, "warn", () => {});
+      const { inputs } = decideDispatch(
+        payloadWith({ previous_attributes: previousAttributes }),
+        config,
+      );
+      const { previous_values: previousValues, ...otherInputs } = inputs;
+      assert.deepEqual(otherInputs, expectedDispatch.inputs);
+      assert.deepEqual(
+        previousValues === undefined ? undefined : JSON.parse(previousValues),
+        expectedPreviousValues,
+      );
+      assert.equal(warning.mock.callCount(), 1);
+    });
+  }
+
+  it("ignores a delivery whose only change is a list of ids that is not a list", (context) => {
+    context.mock.method(console, "warn", () => {});
+    const payload = payloadWith({ previous_attributes: { label_ids: 1 } });
+    assert.match(decideDispatch(payload, config).ignore, /synced field/);
+  });
+
   it("ignores a synced field written by GitHub Sync", () => {
     const payload = payloadWith({
       previous_attributes: { label_ids: [] },
