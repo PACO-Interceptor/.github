@@ -20,6 +20,8 @@ name: Sync issues with Plane
 # - Pull request opened, edited, reviewed, closed or merged: it keeps a link to
 #   it, with its state, in the work item of every issue it references, and moves
 #   that work item between To do, In Progress and In Review (fourth job).
+# - A job above failed: it opens an issue with the label `plane-sync-failure` in
+#   the calling repository, or comments the one that is already open (last job).
 on:
   workflow_call:
     secrets:
@@ -37,10 +39,12 @@ jobs:
     # in a public one only the team (owner, org members or collaborators).
     # The association alone is not enough: a member whose membership of the
     # organization is private is not reported as a member (see docs/plane-sync.md).
+    # The issues opened by the last job to report a failure are never synced.
     if: >-
       github.event_name == 'issues' && github.event.action == 'opened' &&
       (github.event.repository.private ||
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association))
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association)) &&
+      !contains(github.event.issue.labels.*.name, 'plane-sync-failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
@@ -238,10 +242,12 @@ jobs:
 
   update-state:
     # No author filter here: an issue that was not sent to Plane has no work
-    # item, and the job then does nothing.
+    # item, and the job then does nothing. A failure report is left out: with
+    # Plane still down, closing it would fail and open another report.
     if: >-
       github.event_name == 'issues' &&
-      contains(fromJSON('["closed", "reopened", "assigned"]'), github.event.action)
+      contains(fromJSON('["closed", "reopened", "assigned"]'), github.event.action) &&
+      !contains(github.event.issue.labels.*.name, 'plane-sync-failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # One queue per issue so that a close and a reopen seconds apart are
@@ -397,15 +403,17 @@ jobs:
     # Comments of bots are left out, and in a public repository new ones of
     # people outside the team, as in the creation job; an edit or a deletion only
     # touches an existing copy. `issue_comment` also fires for
-    # pull requests, which have no work item.
+    # pull requests, which have no work item. A failure report is left out: with
+    # Plane still down, editing or commenting it would fail and report again.
     if: >-
-      (github.event_name == 'issues' &&
+      ((github.event_name == 'issues' &&
       contains(fromJSON('["assigned", "unassigned", "edited", "labeled", "unlabeled", "field_added", "field_removed"]'),
       github.event.action)) ||
       (github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
       github.event.comment.user.type != 'Bot' &&
       (github.event.action != 'created' || github.event.repository.private ||
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)))
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)))) &&
+      !contains(github.event.issue.labels.*.name, 'plane-sync-failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Every run waits its turn and none is replaced: each one carries a
@@ -1061,3 +1069,57 @@ jobs:
             links=$(jq -c --arg url "$pull_request_url" 'map(select(.url != $url))' <<<"$links")
             move_work_item "$issue" "$work_item" "$links" "pull request ${GH_REPO}#${PR_NUMBER} no longer references this issue"
           done
+
+  report-failure:
+    # A red run of this workflow is easy to miss: nobody is looking at Actions
+    # when they open or comment an issue.
+    needs: [create, update-state, update-details, pull-requests]
+    if: failure()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One queue per repository, so that two failures at once do not open two issues.
+    concurrency:
+      group: plane-failure-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: write
+    steps:
+      - name: Open or comment the issue that reports the failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ACTOR: ${{ github.triggering_actor }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          # The jobs above skip the issues with this label, by the same name.
+          failure_label="plane-sync-failure"
+          failure_label_color="B60205"
+          failure_label_description="The sync with Plane failed"
+          failure_title="Plane sync failed"
+          help_url="https://github.com/PACO-Interceptor/.github/blob/main/docs/plane-sync.md#if-it-stops-working"
+
+          gh label create "$failure_label" --color "$failure_label_color" \
+            --description "$failure_label_description" --force
+
+          body="The sync with Plane failed on \`${EVENT}\` \`${ACTION}\` in #${NUMBER}.
+
+          - [Failed run](${RUN_URL})
+          - [What to do](${help_url})"
+          # Mentioning a bot notifies nobody.
+          if [[ "$ACTOR" != *"[bot]" ]]; then
+            body+=$'\n\n'"@${ACTOR}"
+          fi
+
+          open_report=$(gh issue list --label "$failure_label" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$open_report" ]; then
+            gh issue comment "$open_report" --body "$body"
+          else
+            gh issue create --title "$failure_title" --label "$failure_label" --body "$body"
+          fi
