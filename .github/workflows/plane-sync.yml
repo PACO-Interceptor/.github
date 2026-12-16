@@ -239,10 +239,16 @@ jobs:
 
           plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
 
-          gh issue comment "$ISSUE_NUMBER" --body "Plane work item: [${plane_key}](${plane_url})"
+          # In the body and not in a comment: GitHub emails every comment, and
+          # editing the body emails nobody. The body is read again so that an
+          # edit made while this run was working is kept.
+          body_with_link=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" | jq -c --arg link "Plane work item: [${plane_key}](${plane_url})" '
+            {body: (((.body // "") | sub("\\s+$"; "")) as $text
+              | if $text == "" then $link else $text + "\n\n---\n" + $link end)}')
+          gh api --method PATCH "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --input - <<<"$body_with_link" > /dev/null
 
           # Labels go last: a problem with one of them turns the run red but the
-          # work item, its link and the comment are already there.
+          # work item and both links are already there.
           label_ids='[]'
           while IFS= read -r label; do
             name=$(jq -r '.name' <<<"$label")
@@ -683,7 +689,7 @@ jobs:
               --arg title_changed "$TITLE_CHANGED" --arg body_changed "$BODY_CHANGED" \
               --arg external_id "$external_id" \
               '(if $title_changed == "true" then {name: .title[0:255]} else {} end)
-               + (if $body_changed == "true" then {description_html: ("<p>Opened by <b>" + (.user.login | @html) + "</b> in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ((.body // "") | sub("\n+$"; "") | @html) + "</pre>")} else {} end)' <<<"$issue")
+               + (if $body_changed == "true" then {description_html: ("<p>Opened by <b>" + (.user.login | @html) + "</b> in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ((.body // "") | sub("(^|\\s*---\\s*)Plane work item: \\[[^\\n]*\\s*$"; "") | sub("\n+$"; "") | @html) + "</pre>")} else {} end)' <<<"$issue")
             if [ "$payload" = "{}" ]; then
               echo "Neither the title nor the text of ${external_id} changed."
               exit 0
@@ -1268,14 +1274,6 @@ jobs:
           # that is already closed.
           gh api --method PATCH "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" "${changes[@]}" > /dev/null
           echo "${what_happened} ${external_id} because ${plane_key} is in '${state_name}'."
-
-          # GitHub would only show github-actions as the author of the change.
-          # The login goes without `@`, so the person is not notified.
-          comment="${what_happened} from Plane: ${plane_key} moved to ${state_name}"
-          if [ -n "$ACTOR_LOGIN" ]; then
-            comment+=" by ${ACTOR_LOGIN}"
-          fi
-          gh issue comment "$ISSUE_NUMBER" --body "${comment}."
 
   apply-plane-fields:
     # The inputs say which issue to look at and which fields changed. The new

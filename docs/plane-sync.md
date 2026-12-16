@@ -19,7 +19,8 @@ member or collaborator; see the limits below):
    assignment gives) instead of Backlog. Its assignees are assigned too (see
    Assignees).
 3. A link to the issue is added to the work item.
-4. The Plane identifier (for example `INTER-41`) is commented on the issue.
+4. The Plane identifier (for example `INTER-41`), with a link, is added at the end
+   of the issue's text. Not as a comment, because GitHub emails every comment.
 
 ### Title and text
 
@@ -164,12 +165,10 @@ issue:
 | In the group cancelled (Cancelled) | Closed as not planned; an issue already closed as duplicate is left as it is |
 | In any other group (Backlog, To do, In Progress, In Review) | Open |
 
-The issue is closed even if it has an open pull request. When the issue changes,
-a comment on it says which work item caused it and who moved it, for example
-`Closed from Plane: INTER-41 moved to Done by octocat.` (without `@`, so nobody
-is notified; without a name if the display name of that person in Plane is not a
-GitHub login). When the issue already matches, nothing is done and there is no
-comment.
+The issue is closed even if it has an open pull request. No comment is written,
+so that the only notification is GitHub's own for the change of state; who moved
+the work item is in Plane's activity log. When the issue already matches,
+nothing is done.
 
 Changing the title, the assignees or the labels of the work item changes them in
 the issue, without a comment on it:
