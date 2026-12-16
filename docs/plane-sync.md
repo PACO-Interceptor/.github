@@ -153,8 +153,53 @@ are left out. An issue without a work item is skipped, with a notice in the log.
 All the pull request runs of a repository wait in one queue and none is
 replaced.
 
-Plane to GitHub sync is not done yet.
-A change made in Plane is not sent to GitHub.
+### Plane to GitHub
+
+Moving the work item of an issue to another state in Plane closes or reopens the
+issue:
+
+| State of the work item in Plane | Issue on GitHub |
+|---|---|
+| In the group completed (Done) | Closed as completed |
+| In the group cancelled (Cancelled) | Closed as not planned; an issue already closed as duplicate is left as it is |
+| In any other group (Backlog, To do, In Progress, In Review) | Open |
+
+The issue is closed even if it has an open pull request. When the issue changes,
+a comment on it says which work item caused it and who moved it, for example
+`Closed from Plane: INTER-41 moved to Done by octocat.` (without `@`, so nobody
+is notified; without a name if the display name of that person in Plane is not a
+GitHub login). When the issue already matches, nothing is done and there is no
+comment.
+
+Nothing else travels from Plane to GitHub: not the title, text, assignees,
+labels, priority, dates or comments. Creating a work item in Plane does not
+create an issue.
+
+How it works:
+
+1. Plane sends a webhook to a Cloudflare Worker ([`plane-webhook/`](../plane-webhook/)).
+2. The Worker checks Plane's signature and ignores everything that is not a state
+   change of a synced work item of an enabled repository, and everything written
+   by the account `GitHub Sync`. For the rest, it starts `plane-sync.yml` in the
+   repository of the issue with `workflow_dispatch`, as a GitHub App whose only
+   write permission is Actions.
+3. That run calls the reusable workflow, which checks that the work item belongs
+   to that issue, reads its **current** state in Plane and closes or reopens the
+   issue with the token of the run. The logs stay in the private repository.
+
+Because the run reads the current state and does not trust the event:
+
+- Deliveries that arrive twice or out of order, and runs started by hand, end in
+  the same result.
+- Each issue has its own queue, and of several changes within seconds the last
+  one is applied.
+- There is no loop: what a run does with its token starts no workflows, and the
+  Worker drops what `GitHub Sync` writes in Plane.
+- If the issue and the work item are changed at about the same time, one on each
+  side, the last change to reach Plane wins.
+
+The tests of the Worker need Node 22 and nothing installed:
+`node --test plane-webhook/*.test.mjs`.
 
 ## Set up (each repository)
 
@@ -177,6 +222,20 @@ Then add `.github/workflows/plane-sync.yml` to the repository:
 ```yaml
 name: Sync issues with Plane
 on:
+  workflow_dispatch:
+    inputs:
+      work_item_id:
+        description: Id of the Plane work item that was moved
+        type: string
+        required: true
+      issue_number:
+        description: Number of the issue of that work item
+        type: string
+        required: true
+      plane_user_id:
+        description: Id of the Plane user who moved it
+        type: string
+        required: true
   issues:
     types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, field_added, field_removed]
   issue_comment:
@@ -191,12 +250,54 @@ permissions:
 jobs:
   plane:
     uses: PACO-Interceptor/.github/.github/workflows/plane-sync.yml@main
+    with:
+      work_item_id: ${{ inputs.work_item_id }}
+      issue_number: ${{ inputs.issue_number }}
+      plane_user_id: ${{ inputs.plane_user_id }}
     secrets: inherit
 ```
+
+`workflow_dispatch`, its inputs and the `with` block are what
+[Plane to GitHub](#plane-to-github) needs. The file must be called
+`plane-sync.yml` and be on `main`: that is what the Worker starts.
 
 This repository is public, so the organization's Actions settings must allow
 using reusable workflows from public repositories. If a run fails because the
 workflow cannot be found or is not allowed, check that setting first.
+
+## Set up Plane to GitHub (once)
+
+The secrets below are only pasted where the steps say. Never write them in a
+file of a repository or in a message.
+
+1. **GitHub App.** Organization settings, Developer settings, GitHub Apps, New
+   GitHub App: no webhook, repository permission **Actions: Read and write** and
+   no other, installable only on this organization. Note its App ID, generate a
+   private key (a `.pem` file) and install the App only in the repositories that
+   must react to Plane.
+2. **Worker.** The Cloudflare account (free plan) is registered with the email of
+   the shared account `GitHub Sync`, so whoever can sign in as `GitHub Sync` can
+   get into it and it does not depend on one person. Create a Worker from the
+   Hello World template, paste [`worker.mjs`](../plane-webhook/worker.mjs) as its
+   code, add a file `logic.mjs` next to it with the contents of
+   [`logic.mjs`](../plane-webhook/logic.mjs) and deploy. The same is done to
+   update it after either file changes here: merging does not deploy anything.
+3. **Variables of the Worker** (its Settings, Variables and secrets):
+   - `GITHUB_APP_ID`: the App ID of step 1.
+   - `GITHUB_SYNC_USER_ID`: the Plane user id of `GitHub Sync`, which is the
+     `updated_by_id` of the webhooks caused by the GitHub to Plane sync.
+   - `REPOS`: a JSON object with the enabled repositories and the id of the Plane
+     project of each one, for example
+     `{"PACO-Interceptor/some-repository": "<Plane project id>"}`.
+   - Secret `GITHUB_APP_PRIVATE_KEY`: the whole `.pem` file, as GitHub gave it.
+4. **Webhook.** Plane, workspace settings, Webhooks: create one with the URL of
+   the Worker and only work item events. A project filter is optional, because
+   the Worker already filters with `REPOS`. Plane shows its secret
+   (`plane_wh_...`) when the webhook is created: paste it in the Worker as the
+   secret `PLANE_WEBHOOK_SECRET`.
+
+To enable one more repository: give it the caller above, install the App in it
+and add it to `REPOS` (and to the project filter of the webhook, if there is one).
 
 ## If a step fails
 
@@ -231,6 +332,48 @@ the run of an opened issue whose log already says `Created ...`: finish that
 work item as described in [If a step fails](#if-a-step-fails), without
 re-running it.
 
+### A work item moved in Plane does not close or reopen its issue
+
+First look at the Actions tab of the repository of the issue. If there is a
+failed run, the problem is in the workflow and the causes above apply. If there
+is **no run at all**, the Worker did not start it. That is the only kind of
+failure with no alert by email, because no run fails and no issue is opened: look
+at the logs of the Worker in Cloudflare and at the webhook in Plane's workspace
+settings.
+
+- **Plane disabled the webhook.** When the Worker answers with an error, Plane
+  retries and after several failures disables the webhook. Fix the cause that the
+  log of the Worker shows and then enable the webhook again in Plane. Do not
+  expect what was moved in the meantime to be sent again: move those work items
+  once more, or start their runs by hand (below).
+- **The Worker answers 502**: it could not start the workflow, and its log has
+  GitHub's answer. Usual causes: the App is not installed in that repository
+  (404: install it); the private key was deleted or revoked (401: generate a new
+  one in the App and paste it as `GITHUB_APP_PRIVATE_KEY`); the workflow of the
+  repository has no `workflow_dispatch` or is disabled (422 or 403: compare it
+  with the caller in [Set up](#set-up-each-repository) and enable it).
+- **The Worker answers 401**: `PLANE_WEBHOOK_SECRET` is not the secret of the
+  webhook. A webhook that was created again has a new secret.
+- **The Worker answers 200 `Ignored: ...`**: the answer says why, for example a
+  repository that is missing from `REPOS` or has another project id there.
+
+To check each half on its own:
+
+- The Worker is up and rejects unsigned requests if this prints `401`:
+
+  ```sh
+  curl -s -o /dev/null -w '%{http_code}\n' -X POST <url of the Worker> -d '{}'
+  ```
+
+- The workflow works without the Worker, with the id of a work item and the
+  number of its issue (this really closes or reopens the issue if it does not
+  match the work item):
+
+  ```sh
+  gh workflow run plane-sync.yml -R PACO-Interceptor/<repository> \
+    -f work_item_id=<work item id> -f issue_number=<number> -f plane_user_id=<Plane user id>
+  ```
+
 ## Limits and known gaps
 
 - Issues with the label `plane-sync-failure` are never synced. If the job that
@@ -250,6 +393,10 @@ re-running it.
   link change, states, state change, comment); one more to create In Review, and
   one more for every further page of 100 links, up to 10 pages. A pull request
   that references no issue uses none.
+- A run started from Plane uses four requests (members, project, work item,
+  states), whether it changes the issue or not.
+- Any state change of a synced work item counts, also one made by an automation
+  of Plane: an automation that closes work items closes their issues too.
 - Unlinking an issue from the sidebar of a pull request fires no event, and
   nothing says which issues were linked before: the link to the pull request
   stays in the work item, and keeps counting with the state it had, until it is
