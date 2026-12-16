@@ -22,6 +22,8 @@ name: Sync issues with Plane
 #   that work item between To do, In Progress and In Review (fourth job).
 # - Work item moved in Plane (the caller's `workflow_dispatch`, started by the
 #   Worker in plane-webhook/): it closes or reopens the issue (fifth job).
+# - Title, assignees or labels of a work item changed in Plane (same dispatch, with
+#   `previous_values`): it copies that change to the issue (sixth job).
 # - A job above failed: it opens an issue with the label `plane-sync-failure` in
 #   the calling repository, or comments on the one that is already open (last job).
 on:
@@ -38,6 +40,10 @@ on:
         required: false
       plane_user_id:
         description: Id of the Plane user who moved it
+        type: string
+        required: false
+      previous_values:
+        description: Plane values before the change, as JSON; empty if only the state changed
         type: string
         required: false
     secrets:
@@ -1089,7 +1095,11 @@ jobs:
   apply-plane-state:
     # The inputs only say which issue to look at. What is done to it comes from
     # the state the work item has now in Plane.
-    if: github.event_name == 'workflow_dispatch'
+    # A change of fields alone must not close or reopen the issue. The input is
+    # searched as text: with fromJSON a malformed one would break the condition.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.previous_values == '' || contains(inputs.previous_values, '"state"'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # One queue per issue. GitHub keeps only the newest waiting run, which is
@@ -1267,10 +1277,330 @@ jobs:
           fi
           gh issue comment "$ISSUE_NUMBER" --body "${comment}."
 
+  apply-plane-fields:
+    # The inputs say which issue to look at and which fields changed. The new
+    # values come from what the work item has now in Plane.
+    if: github.event_name == 'workflow_dispatch' && inputs.previous_values != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Every run waits its turn and none is replaced: who to add or remove is
+    # computed from the previous values of that run, so a run that was dropped
+    # would lose its change.
+    concurrency:
+      group: plane-from-plane-fields-${{ github.repository }}-${{ inputs.issue_number }}
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      issues: write
+    outputs:
+      actor_login: ${{ steps.actor.outputs.actor_login }}
+    steps:
+      # A step of its own and the first one, so that a failure of the next one
+      # can still mention who changed the work item.
+      - name: Find the GitHub login of who changed the work item
+        id: actor
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          PLANE_USER_ID: ${{ inputs.plane_user_id }}
+        run: |
+          set -euo pipefail
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # Plane accounts are matched by their display name, which must be the
+          # GitHub login, as with the assignees.
+          members=$(plane "${plane_project_url}/project-members/")
+          login=$(jq -r --arg id "$PLANE_USER_ID" '
+            [.. | objects | select(.id == $id) | .display_name // empty] | .[0] // empty' <<<"$members")
+          # A display name is free text: only something that can be a GitHub
+          # login becomes an output (a line break would inject other outputs).
+          github_login_pattern='^[A-Za-z0-9-]{1,39}$'
+          if [[ "$login" =~ $github_login_pattern ]]; then
+            echo "actor_login=${login}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No member of the Plane project with the id of the input has a GitHub login as display name."
+          fi
+
+      - name: Copy the title, assignees and labels of the work item to the issue
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Inputs can be typed by anyone allowed to run workflows; they only
+          # travel through the environment and are checked before use.
+          WORK_ITEM_ID: ${{ inputs.work_item_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          PREVIOUS_VALUES: ${{ inputs.previous_values }}
+        run: |
+          set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          issue_number_pattern='^[1-9][0-9]*$'
+          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
+            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
+            exit 1
+          fi
+          # Slurped, so that two JSON values in a row are refused too.
+          if ! jq -es --arg uuid "$uuid_pattern" '
+            length == 1 and (.[0] | type == "object" and all(to_entries[];
+              if .key == "name" or .key == "state" then .value == true
+              elif .key == "assignees" or .key == "labels" then
+                .value | type == "array" and all(.[]; type == "string" and test($uuid))
+              else false end))' <<<"$PREVIOUS_VALUES" > /dev/null; then
+            echo "::error::previous_values must be a JSON object with no keys but name and state (true) and assignees and labels (lists of ids)."
+            exit 1
+          fi
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # A limit so that a wrong "next page" answer cannot use up the quota.
+          max_label_pages=10
+
+          # Prints the labels of the project as one JSON array.
+          list_labels() {
+            local cursor="" labels='[]' page query page_number
+            for ((page_number = 1; page_number <= max_label_pages; page_number++)); do
+              query=(--data-urlencode "per_page=100")
+              if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+              page=$(plane --get "${query[@]}" "${plane_project_url}/labels/")
+              labels=$(jq -c --argjson labels "$labels" '$labels + (if type == "array" then . else .results end)' <<<"$page")
+              cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+              if [ -z "$cursor" ]; then break; fi
+            done
+            echo "$labels"
+          }
+
+          # Without this check, the inputs could change any issue of the
+          # repository with the values of any work item.
+          work_item=$(plane "${plane_project_url}/work-items/${WORK_ITEM_ID}/")
+          if ! jq -e --arg external_id "$external_id" \
+            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
+            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
+            exit 1
+          fi
+          # A missing list read as an empty one would remove everything it had before.
+          if ! jq -e '(.assignees | type == "array") and (.labels | type == "array")' <<<"$work_item" > /dev/null; then
+            echo "::error::Plane did not return the assignees and the labels of the work item."
+            exit 1
+          fi
+          current_assignee_ids=$(jq -c '[.assignees[] | if type == "object" then .id else . end]' <<<"$work_item")
+          current_label_ids=$(jq -c '[.labels[] | if type == "object" then .id else . end]' <<<"$work_item")
+
+          members=$(plane "${plane_project_url}/project-members/")
+          project_labels=$(list_labels)
+
+          # Prints the display name of the project member with that id, or nothing.
+          display_name_of() {
+            jq -r --arg id "$1" '
+              [.. | objects | select(.id == $id) | .display_name // empty] | .[0] // empty' <<<"$members"
+          }
+
+          # Prints the project label with that id as JSON, or nothing.
+          label_of() {
+            jq -c --arg id "$1" 'map(select(.id == $id)) | .[0] // empty' <<<"$project_labels"
+          }
+
+          # Names are text typed in Plane: they are logged as JSON after a fixed
+          # prefix and without `::`, so they cannot inject a workflow command.
+          for id in $(jq -r '.[]' <<<"$current_assignee_ids"); do
+            printf 'Assignee in Plane now: %s %s\n' "$id" "$(display_name_of "$id" | jq -R . | sed 's/::/: :/g')"
+          done
+          for id in $(jq -r '.[]' <<<"$current_label_ids"); do
+            printf 'Label in Plane now: %s %s\n' "$id" "$(label_of "$id" | jq -c '.name' | sed 's/::/: :/g')"
+          done
+
+          # Whether previous_values says that the given field changed.
+          changed() {
+            jq -e --arg key "$1" 'has($key)' <<<"$PREVIOUS_VALUES" > /dev/null
+          }
+
+          # Prints the ids that are in the first JSON list and not in the second.
+          ids_only_in() {
+            jq -rn --argjson first "$1" --argjson second "$2" '($first - $second) | unique[]'
+          }
+
+          issue_path="repos/${GH_REPO}/issues/${ISSUE_NUMBER}"
+
+          if changed name; then
+            plane_title=$(jq -r '.name // ""' <<<"$work_item")
+            if [ -z "$plane_title" ]; then
+              echo "::error::Plane did not return the name of the work item."
+              exit 1
+            fi
+            issue_title=$(gh api "$issue_path" --jq '.title')
+            if [ "$plane_title" = "$issue_title" ]; then
+              echo "${external_id} already has the title of its work item."
+            else
+              gh api --method PATCH "$issue_path" -f title="$plane_title" > /dev/null
+              echo "Updated the title of ${external_id}."
+            fi
+          fi
+
+          if changed assignees; then
+            # Plane accounts are matched by their display name, which must be
+            # the GitHub login.
+            github_login_pattern='^[A-Za-z0-9-]{1,39}$'
+
+            # Adds (POST) or removes (DELETE) in the issue the person with the
+            # given Plane id. Who cannot be matched is skipped.
+            change_assignee() {
+              local method="$1" id="$2" login
+              login=$(display_name_of "$id")
+              if ! [[ "$login" =~ $github_login_pattern ]]; then
+                echo "::warning::No member of the Plane project with the id ${id} has a GitHub login as display name: its assignment is not copied."
+                return 0
+              fi
+              gh api --method "$method" "${issue_path}/assignees" -f "assignees[]=${login}" > /dev/null
+              echo "${method} '${login}' as assignee of ${external_id}."
+            }
+
+            previous_assignee_ids=$(jq -c '.assignees' <<<"$PREVIOUS_VALUES")
+            ids_to_add=$(ids_only_in "$current_assignee_ids" "$previous_assignee_ids")
+            ids_to_remove=$(ids_only_in "$previous_assignee_ids" "$current_assignee_ids")
+            for id in $ids_to_add; do change_assignee POST "$id"; done
+            for id in $ids_to_remove; do change_assignee DELETE "$id"; done
+          fi
+
+          if changed labels; then
+            # What `gh label create` accepts as a colour, once the `#` is gone.
+            label_color_pattern='^[0-9a-fA-F]{6}$'
+
+            # Encoded for a URL path: with a raw space, `/` or `#` GitHub would
+            # answer 404 and a label that is still there would look removed.
+            # `@uri` leaves dots as they are, and a label named `..` would turn
+            # the removal of one label into the removal of all of them.
+            url_encoded() {
+              jq -rn --arg text "$1" '$text | @uri | gsub("\\."; "%2E")'
+            }
+
+            # Runs `gh api` with the given arguments. Returns 0 if it worked and
+            # 4 if GitHub answered 404; any other error stops the script.
+            not_found_status=4
+            gh_api_unless_missing() {
+              local error_file
+              error_file=$(mktemp)
+              if gh api "$@" > /dev/null 2> "$error_file"; then
+                rm -f "$error_file"
+                return 0
+              fi
+              if grep -q 'HTTP 404' "$error_file"; then
+                rm -f "$error_file"
+                return "$not_found_status"
+              fi
+              cat "$error_file" >&2
+              rm -f "$error_file"
+              exit 1
+            }
+
+            previous_label_ids=$(jq -c '.labels' <<<"$PREVIOUS_VALUES")
+            ids_to_add=$(ids_only_in "$current_label_ids" "$previous_label_ids")
+            ids_to_remove=$(ids_only_in "$previous_label_ids" "$current_label_ids")
+
+            for id in $ids_to_add; do
+              label=$(label_of "$id")
+              if [ -z "$label" ]; then
+                echo "::warning::The Plane project has no label with the id ${id}: it is not copied."
+                continue
+              fi
+              name=$(jq -r '.name' <<<"$label")
+              label_path="repos/${GH_REPO}/labels/$(url_encoded "$name")"
+              lookup_status=0
+              (gh_api_unless_missing "$label_path") || lookup_status=$?
+              if [ "$lookup_status" = "$not_found_status" ]; then
+                color_arguments=()
+                color=$(jq -r '.color // "" | ltrimstr("#")' <<<"$label")
+                if [[ "$color" =~ $label_color_pattern ]]; then
+                  color_arguments=(--color "$color")
+                fi
+                if ! gh label create "${color_arguments[@]}" -- "$name"; then
+                  # The run of another issue may have created it just now.
+                  gh api "$label_path" > /dev/null
+                fi
+              elif [ "$lookup_status" != 0 ]; then
+                exit "$lookup_status"
+              fi
+              gh api --method POST "${issue_path}/labels" -f "labels[]=${name}" > /dev/null
+              echo "Added a label (Plane id ${id}) to ${external_id}."
+            done
+
+            for id in $ids_to_remove; do
+              label=$(label_of "$id")
+              if [ -z "$label" ]; then
+                echo "::warning::The Plane project has no label with the id ${id}: it cannot be removed from the issue."
+                continue
+              fi
+              name=$(jq -r '.name' <<<"$label")
+              removal_status=0
+              (gh_api_unless_missing --method DELETE "${issue_path}/labels/$(url_encoded "$name")") || removal_status=$?
+              if [ "$removal_status" = 0 ]; then
+                echo "Removed a label (Plane id ${id}) from ${external_id}."
+              elif [ "$removal_status" = "$not_found_status" ]; then
+                echo "The label with the Plane id ${id} was not on ${external_id}."
+              else
+                exit "$removal_status"
+              fi
+            done
+          fi
+
   report-failure:
     # A red run of this workflow is easy to miss: nobody is looking at Actions
     # when they open or comment an issue.
-    needs: [create, update-state, update-details, pull-requests, apply-plane-state]
+    needs: [create, update-state, update-details, pull-requests, apply-plane-state, apply-plane-fields]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1286,9 +1616,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          # A run started from Plane is triggered by a bot: who moved the work
-          # item is the person to mention, when the job could find out.
-          ACTOR: ${{ needs.apply-plane-state.outputs.actor_login || github.triggering_actor }}
+          # A run started from Plane is triggered by a bot: who changed the work
+          # item is the person to mention, when one of its jobs could find out.
+          ACTOR: ${{ needs.apply-plane-state.outputs.actor_login || needs.apply-plane-fields.outputs.actor_login || github.triggering_actor }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
           NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.issue_number }}

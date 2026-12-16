@@ -1,6 +1,6 @@
-// Cloudflare Worker that receives Plane's webhook and, when a person moved the
-// work item of a GitHub issue to another state, starts the sync workflow in the
-// repository of that issue. It never touches the issue itself: the workflow does,
+// Cloudflare Worker that receives Plane's webhook and, when a person changed the
+// state, title, assignees or labels of the work item of a GitHub issue, starts the
+// sync workflow in the repository of that issue. It never touches the issue itself: the workflow does,
 // with its own token.
 //
 // Environment: secrets PLANE_WEBHOOK_SECRET and GITHUB_APP_PRIVATE_KEY; variables

@@ -7,7 +7,12 @@ const ORGANIZATION = "PACO-Interceptor";
 const WORKFLOW_FILE = "plane-sync.yml";
 const WORKFLOW_REF = "main";
 
-const STATE_CHANGE_EVENT = "workitem.updated";
+const WORK_ITEM_UPDATED_EVENT = "workitem.updated";
+// Keys of `previous_attributes` as Plane names them.
+const STATE_ATTRIBUTE = "state_id";
+const NAME_ATTRIBUTE = "name";
+// Lists of ids, by the key they get in the input `previous_values`.
+const ID_LIST_ATTRIBUTES = { assignees: "assignee_ids", labels: "label_ids" };
 const SYNCED_EXTERNAL_SOURCE = "github";
 // The number must end the id: comments synced to Plane have longer ids.
 const ISSUE_EXTERNAL_ID_PATTERN = new RegExp(
@@ -75,9 +80,31 @@ function parsePreviousAttributes(previousAttributes) {
     return JSON.parse(previousAttributes);
   } catch (error) {
     if (!(error instanceof SyntaxError)) throw error;
-    // Unreadable means no state change can be proved, which is ignored.
+    // Unreadable means no change can be proved, which is ignored.
     return null;
   }
+}
+
+/**
+ * Says which synced fields other than the state changed, in the shape the workflow
+ * reads: `{name: true, assignees: [ids before], labels: [ids before]}`, with only
+ * the keys of what changed. The previous title is free text and is not needed.
+ */
+function previousValuesOfSyncedFields(previousAttributes) {
+  const previousValues = {};
+  if (Object.hasOwn(previousAttributes, NAME_ATTRIBUTE)) previousValues.name = true;
+  for (const [field, attribute] of Object.entries(ID_LIST_ATTRIBUTES)) {
+    if (!Object.hasOwn(previousAttributes, attribute)) continue;
+    const previousIds = previousAttributes[attribute] ?? [];
+    // Dropped instead of throwing: a 500 is retried, and repeated ones make Plane
+    // disable the webhook, for closing and reopening too.
+    if (!Array.isArray(previousIds)) {
+      console.warn(`Ignoring ${attribute}: its previous value is not a list`);
+      continue;
+    }
+    previousValues[field] = previousIds.map((item) => String(item?.id ?? item));
+  }
+  return previousValues;
 }
 
 /**
@@ -88,12 +115,18 @@ function parsePreviousAttributes(previousAttributes) {
  * @returns `{repo, inputs}` for the workflow to start, or `{ignore: reason}`.
  */
 export function decideDispatch(payload, config) {
-  if (payload.event !== STATE_CHANGE_EVENT) {
-    return { ignore: `event is not ${STATE_CHANGE_EVENT}` };
+  if (payload.event !== WORK_ITEM_UPDATED_EVENT) {
+    return { ignore: `event is not ${WORK_ITEM_UPDATED_EVENT}` };
   }
   const previousAttributes = parsePreviousAttributes(payload.previous_attributes);
-  if (!previousAttributes || !Object.hasOwn(previousAttributes, "state_id")) {
-    return { ignore: "the state did not change" };
+  if (!previousAttributes) {
+    return { ignore: "neither the state nor a synced field changed" };
+  }
+  const stateChanged = Object.hasOwn(previousAttributes, STATE_ATTRIBUTE);
+  const previousValues = previousValuesOfSyncedFields(previousAttributes);
+  const fieldsChanged = Object.keys(previousValues).length > 0;
+  if (!stateChanged && !fieldsChanged) {
+    return { ignore: "neither the state nor a synced field changed" };
   }
   const workItem = payload.data;
   if (workItem?.external_source !== SYNCED_EXTERNAL_SOURCE) {
@@ -115,14 +148,19 @@ export function decideDispatch(payload, config) {
   if (workItem.updated_by_id === config.githubSyncUserId) {
     return { ignore: "the change was written by GitHub Sync" };
   }
-  return {
-    repo,
-    inputs: {
-      work_item_id: String(workItem.id),
-      issue_number: issueNumber,
-      plane_user_id: String(workItem.updated_by_id ?? ""),
-    },
+  const inputs = {
+    work_item_id: String(workItem.id),
+    issue_number: issueNumber,
+    plane_user_id: String(workItem.updated_by_id ?? ""),
   };
+  // Left out when only the state changed: without it the workflow only closes or
+  // reopens, and a caller that does not declare the input keeps working.
+  if (fieldsChanged) {
+    inputs.previous_values = JSON.stringify(
+      stateChanged ? { ...previousValues, state: true } : previousValues,
+    );
+  }
+  return { repo, inputs };
 }
 
 function bytesToBase64Url(bytes) {
