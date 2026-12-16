@@ -20,10 +20,26 @@ name: Sync issues with Plane
 # - Pull request opened, edited, reviewed, closed or merged: it keeps a link to
 #   it, with its state, in the work item of every issue it references, and moves
 #   that work item between To do, In Progress and In Review (fourth job).
+# - Work item moved in Plane (the caller's `workflow_dispatch`, started by the
+#   Worker in plane-webhook/): it closes or reopens the issue (fifth job).
 # - A job above failed: it opens an issue with the label `plane-sync-failure` in
 #   the calling repository, or comments on the one that is already open (last job).
 on:
   workflow_call:
+    # Only sent by the caller's `workflow_dispatch`; other events leave them empty.
+    inputs:
+      work_item_id:
+        description: Id of the Plane work item that was moved
+        type: string
+        required: false
+      issue_number:
+        description: Number of the issue of that work item, in the calling repository
+        type: string
+        required: false
+      plane_user_id:
+        description: Id of the Plane user who moved it
+        type: string
+        required: false
     secrets:
       PLANE_API_KEY:
         description: Personal access token of the shared Plane account GitHub Sync
@@ -1070,10 +1086,190 @@ jobs:
             move_work_item "$issue" "$work_item" "$links" "pull request ${GH_REPO}#${PR_NUMBER} no longer references this issue"
           done
 
+  apply-plane-state:
+    # The inputs only say which issue to look at. What is done to it comes from
+    # the state the work item has now in Plane.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One queue per issue. GitHub keeps only the newest waiting run, which is
+    # enough: each run reads the current state.
+    concurrency:
+      group: plane-from-plane-${{ github.repository }}-${{ inputs.issue_number }}
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    outputs:
+      actor_login: ${{ steps.actor.outputs.actor_login }}
+    steps:
+      # A step of its own and the first one, so that a failure of the next one
+      # can still mention who moved the work item.
+      - name: Find the GitHub login of who moved the work item
+        id: actor
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          PLANE_USER_ID: ${{ inputs.plane_user_id }}
+        run: |
+          set -euo pipefail
+
+          for required in PLANE_API_KEY PLANE_WORKSPACE_SLUG PLANE_PROJECT_ID; do
+            if [ -z "${!required}" ]; then
+              echo "::error::$required is empty: see docs/plane-sync.md in the organization .github repository."
+              exit 1
+            fi
+          done
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # Plane accounts are matched by their display name, which must be the
+          # GitHub login, as with the assignees.
+          members=$(plane "${plane_project_url}/project-members/")
+          login=$(jq -r --arg id "$PLANE_USER_ID" '
+            [.. | objects | select(.id == $id) | .display_name // empty] | .[0] // empty' <<<"$members")
+          # A display name is free text: only something that can be a GitHub
+          # login becomes an output (a line break would inject other outputs).
+          github_login_pattern='^[A-Za-z0-9-]{1,39}$'
+          if [[ "$login" =~ $github_login_pattern ]]; then
+            echo "actor_login=${login}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No member of the Plane project with the id of the input has a GitHub login as display name."
+          fi
+
+      - name: Close or reopen the issue as its work item says
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Inputs can be typed by anyone allowed to run workflows; they only
+          # travel through the environment and are checked before use.
+          WORK_ITEM_ID: ${{ inputs.work_item_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          ACTOR_LOGIN: ${{ steps.actor.outputs.actor_login }}
+        run: |
+          set -euo pipefail
+
+          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          issue_number_pattern='^[1-9][0-9]*$'
+          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
+            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
+            exit 1
+          fi
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+
+          # Same function as in the previous step (a step cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          project_identifier=$(plane "${plane_project_url}/" | jq -r '.identifier // empty')
+          if [ -z "$project_identifier" ]; then
+            echo "::error::Plane did not return the project identifier."
+            exit 1
+          fi
+
+          # Without this check, the inputs could close any issue of the
+          # repository with the state of any work item.
+          work_item=$(plane "${plane_project_url}/work-items/${WORK_ITEM_ID}/")
+          if ! jq -e --arg external_id "$external_id" \
+            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
+            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
+            exit 1
+          fi
+          plane_key="${project_identifier}-$(jq -r '.sequence_id' <<<"$work_item")"
+          state_id=$(jq -r '.state | if type == "object" then .id else . end' <<<"$work_item")
+
+          states=$(plane "${plane_project_url}/states/")
+          state=$(jq -c --arg id "$state_id" '(if type == "array" then . else .results end) | map(select(.id == $id)) | .[0] // {}' <<<"$states")
+          state_group=$(jq -r '.group // empty' <<<"$state")
+          # Without `@`: the name goes into a comment and must not mention anyone.
+          state_name=$(jq -r '.name // "" | gsub("@"; "")' <<<"$state")
+
+          issue=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}")
+          issue_state=$(jq -r '.state' <<<"$issue")
+          close_reason=$(jq -r '.state_reason // empty' <<<"$issue")
+
+          # What the issue must look like; nothing is done when it already does.
+          changes=()
+          what_happened=""
+          case "$state_group" in
+            completed)
+              if [ "$issue_state" != "closed" ] || [ "$close_reason" != "completed" ]; then
+                changes=(-f state=closed -f state_reason=completed)
+                what_happened="Closed"
+              fi ;;
+            cancelled)
+              # A duplicate is already a way of being cancelled.
+              if [ "$issue_state" != "closed" ] || { [ "$close_reason" != "not_planned" ] && [ "$close_reason" != "duplicate" ]; }; then
+                changes=(-f state=closed -f state_reason=not_planned)
+                what_happened="Closed"
+              fi ;;
+            backlog|unstarted|started)
+              if [ "$issue_state" = "closed" ]; then
+                changes=(-f state=open -f state_reason=reopened)
+                what_happened="Reopened"
+              fi ;;
+            *)
+              echo "::error::The state of ${plane_key} is in the group '${state_group}', which this job does not know."
+              exit 1 ;;
+          esac
+
+          if [ "${#changes[@]}" -eq 0 ]; then
+            echo "${external_id} already matches ${plane_key} ('${state_name}')."
+            exit 0
+          fi
+
+          # Not `gh issue close`, which does not change the reason of an issue
+          # that is already closed.
+          gh api --method PATCH "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" "${changes[@]}" > /dev/null
+          echo "${what_happened} ${external_id} because ${plane_key} is in '${state_name}'."
+
+          # GitHub would only show github-actions as the author of the change.
+          # The login goes without `@`, so the person is not notified.
+          comment="${what_happened} from Plane: ${plane_key} moved to ${state_name}"
+          if [ -n "$ACTOR_LOGIN" ]; then
+            comment+=" by ${ACTOR_LOGIN}"
+          fi
+          gh issue comment "$ISSUE_NUMBER" --body "${comment}."
+
   report-failure:
     # A red run of this workflow is easy to miss: nobody is looking at Actions
     # when they open or comment an issue.
-    needs: [create, update-state, update-details, pull-requests]
+    needs: [create, update-state, update-details, pull-requests, apply-plane-state]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1089,10 +1285,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          ACTOR: ${{ github.triggering_actor }}
+          # A run started from Plane is triggered by a bot: who moved the work
+          # item is the person to mention, when the job could find out.
+          ACTOR: ${{ needs.apply-plane-state.outputs.actor_login || github.triggering_actor }}
           EVENT: ${{ github.event_name }}
           ACTION: ${{ github.event.action }}
-          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || inputs.issue_number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -1107,7 +1305,12 @@ jobs:
           gh label create "$failure_label" --color "$failure_label_color" \
             --description "$failure_label_description" --force
 
-          body="The sync with Plane failed on \`${EVENT}\` \`${ACTION}\` in #${NUMBER}.
+          # A workflow_dispatch has no action.
+          event_description="\`${EVENT}\`"
+          if [ -n "$ACTION" ]; then
+            event_description+=" \`${ACTION}\`"
+          fi
+          body="The sync with Plane failed on ${event_description} in #${NUMBER}.
 
           - [Failed run](${RUN_URL})
           - [What to do](${help_url})"
