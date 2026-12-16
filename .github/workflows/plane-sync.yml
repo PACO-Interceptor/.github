@@ -1522,8 +1522,10 @@ jobs:
 
             # Encoded for a URL path: with a raw space, `/` or `#` GitHub would
             # answer 404 and a label that is still there would look removed.
+            # `@uri` leaves dots as they are, and a label named `..` would turn
+            # the removal of one label into the removal of all of them.
             url_encoded() {
-              jq -rn --arg text "$1" '$text | @uri'
+              jq -rn --arg text "$1" '$text | @uri | gsub("\\."; "%2E")'
             }
 
             # Runs `gh api` with the given arguments. Returns 0 if it worked and
