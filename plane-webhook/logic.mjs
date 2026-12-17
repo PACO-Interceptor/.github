@@ -1,5 +1,6 @@
-// Logic of the Worker that receives Plane's webhook and starts the sync workflow
-// in the repository of the issue (see worker.mjs). Only web APIs are used
+// Logic of the Worker that receives Plane's webhook, and checks on a schedule for
+// descriptions edited in Plane, and starts the sync workflow in the repository of
+// the issue (see worker.mjs). Only web APIs are used
 // (no Buffer, no node:*): a Cloudflare Worker has no Node APIs by default, while
 // Node has these, so the tests run without installing anything.
 
@@ -32,6 +33,21 @@ const GITHUB_API_VERSION = "2022-11-28";
 const USER_AGENT = "plane-webhook-worker";
 const MAX_ERROR_TEXT_LENGTH = 500;
 
+const PLANE_API_URL = "https://api.plane.so/api/v1";
+const PLANE_WORKSPACE = "interceptor";
+// Only the first page is read, one request per project: with more work items than
+// this, the check relies on Plane returning the last updated ones first.
+const PLANE_PAGE_SIZE = 100;
+const PLANE_RATE_LIMIT_HEADER = "X-RateLimit-Remaining";
+// Twice the interval of the Cron Trigger, so that one skipped run loses nothing.
+const DESCRIPTION_CHECK_WINDOW_MINUTES = 10;
+// Each candidate can take two subrequests, and the free plan allows 50 per run.
+const MAX_DESCRIPTION_CANDIDATES = 15;
+// The reference the sync workflow leaves in the footer of an issue (`link_line`).
+const SYNC_REFERENCE_PATTERN =
+  /<!-- plane-sync work-item=([^ ]+) github=([0-9a-f]+) plane=([0-9a-f]+) -->/g;
+
+const SECONDS_PER_MINUTE = 60;
 const MILLISECONDS_PER_SECOND = 1000;
 // Backdated, as GitHub recommends, in case this clock is ahead of theirs.
 const JWT_BACKDATE_SECONDS = 60;
@@ -468,11 +484,11 @@ async function callGitHub(fetchFn, method, path, token, body) {
 }
 
 /**
- * Starts the sync workflow of `repo` ("owner/name") with `inputs`, as the GitHub App
- * described by `env.GITHUB_APP_ID` and `env.GITHUB_APP_PRIVATE_KEY`.
+ * Returns a token of the GitHub App described by `env.GITHUB_APP_ID` and
+ * `env.GITHUB_APP_PRIVATE_KEY`, limited to `repo` ("owner/name") and to `permissions`.
  * Throws with GitHub's status and text if any of the calls is refused.
  */
-export async function dispatch(repo, inputs, env, fetchFn) {
+export async function installationToken(repo, permissions, env, fetchFn) {
   const appToken = await githubAppJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
   const installationResponse = await callGitHub(
     fetchFn, "GET", `/repos/${repo}/installation`, appToken,
@@ -482,12 +498,106 @@ export async function dispatch(repo, inputs, env, fetchFn) {
   const repositoryName = repo.split("/")[1];
   const tokenResponse = await callGitHub(
     fetchFn, "POST", `/app/installations/${installationId}/access_tokens`, appToken,
-    { repositories: [repositoryName], permissions: { actions: "write" } },
+    { repositories: [repositoryName], permissions },
   );
-  const { token: installationToken } = await tokenResponse.json();
+  const { token } = await tokenResponse.json();
+  return token;
+}
 
+/** Starts the sync workflow of `repo` with `inputs`, using an installation `token`. */
+export async function startWorkflow(repo, inputs, token, fetchFn) {
   await callGitHub(
     fetchFn, "POST", `/repos/${repo}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
-    installationToken, { ref: WORKFLOW_REF, inputs },
+    token, { ref: WORKFLOW_REF, inputs },
   );
+}
+
+/**
+ * Starts the sync workflow of `repo` ("owner/name") with `inputs`, as the GitHub App
+ * described by `env.GITHUB_APP_ID` and `env.GITHUB_APP_PRIVATE_KEY`.
+ * Throws with GitHub's status and text if any of the calls is refused.
+ */
+export async function dispatch(repo, inputs, env, fetchFn) {
+  // Only Actions: the webhook must keep working while the App has no other permission.
+  const token = await installationToken(repo, { actions: "write" }, env, fetchFn);
+  await startWorkflow(repo, inputs, token, fetchFn);
+}
+
+/** Returns the issue `issueNumber` of `repo` as GitHub's API gives it. */
+export async function readIssue(repo, issueNumber, token, fetchFn) {
+  const response = await callGitHub(fetchFn, "GET", `/repos/${repo}/issues/${issueNumber}`, token);
+  return response.json();
+}
+
+/**
+ * Returns the work items of a Plane project, the last updated first if Plane
+ * honours the order. Only one page is read.
+ */
+export async function recentWorkItems(projectId, apiKey, fetchFn) {
+  const path = `/workspaces/${PLANE_WORKSPACE}/projects/${projectId}/work-items/`;
+  const query = new URLSearchParams({ order_by: "-updated_at", per_page: String(PLANE_PAGE_SIZE) });
+  const response = await fetchFn(`${PLANE_API_URL}${path}?${query}`, {
+    headers: { "X-API-Key": apiKey, "User-Agent": USER_AGENT },
+  });
+  if (!response.ok) {
+    const text = (await response.text()).slice(0, MAX_ERROR_TEXT_LENGTH);
+    throw new Error(`Plane answered ${response.status} to GET ${path}: ${text}`);
+  }
+  const remaining = response.headers.get(PLANE_RATE_LIMIT_HEADER);
+  if (remaining !== null) console.log(`Plane ${PLANE_RATE_LIMIT_HEADER}: ${remaining}`);
+  const answer = await response.json();
+  const workItems = Array.isArray(answer) ? answer : answer.results;
+  if (!Array.isArray(workItems)) throw new Error(`Plane did not return a list to GET ${path}`);
+  return workItems;
+}
+
+/**
+ * Picks the work items whose description may have to be copied to their issue:
+ * updated within the window and synced with an issue of a listed repository, in
+ * the project of that repository. The window is checked here, item by item, so it
+ * holds whatever order Plane returns.
+ *
+ * @param workItems Work items as Plane's REST API lists them, with `project`.
+ * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, descriptionRepos: ["<owner>/<repo>"]}`.
+ * @param nowMs Current time in milliseconds since the epoch.
+ * @returns `[{repo, issueNumber, workItem}]`.
+ */
+export function descriptionCandidates(workItems, config, nowMs) {
+  const windowMs = DESCRIPTION_CHECK_WINDOW_MINUTES * SECONDS_PER_MINUTE * MILLISECONDS_PER_SECOND;
+  const candidates = [];
+  for (const workItem of workItems) {
+    // An unreadable date gives NaN, which fails the comparison.
+    const updatedRecently = nowMs - Date.parse(workItem.updated_at) <= windowMs;
+    if (!updatedRecently || workItem.external_source !== SYNCED_EXTERNAL_SOURCE) continue;
+    const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem.external_id ?? "");
+    if (!match) continue;
+    const [, repo, , issueNumber] = match;
+    if (!config.descriptionRepos.includes(repo) || config.repos[repo] !== workItem.project) continue;
+    candidates.push({ repo, issueNumber, workItem });
+  }
+  if (candidates.length > MAX_DESCRIPTION_CANDIDATES) {
+    console.warn(
+      `${candidates.length} work items were updated recently: only ${MAX_DESCRIPTION_CANDIDATES} are checked`,
+    );
+  }
+  return candidates.slice(0, MAX_DESCRIPTION_CANDIDATES);
+}
+
+/**
+ * Returns `{githubHash, planeHash}` from the last sync reference in `issueBody`, or
+ * null if there is none or it is the reference of another work item.
+ */
+export function syncReferenceOf(issueBody, workItemId) {
+  const last = [...(issueBody ?? "").matchAll(SYNC_REFERENCE_PATTERN)].at(-1);
+  if (!last || last[1] !== workItemId) return null;
+  return { githubHash: last[2], planeHash: last[3] };
+}
+
+/** Returns the hex SHA-256 of `text` as UTF-8, which is what the workflow stores. */
+export async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", textEncoder.encode(text));
+  return Array.from(
+    new Uint8Array(digest),
+    (byte) => byte.toString(HEX_RADIX).padStart(HEX_CHARACTERS_PER_BYTE, "0"),
+  ).join("");
 }

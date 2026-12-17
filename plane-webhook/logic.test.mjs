@@ -13,6 +13,8 @@ import {
   verifySignature,
 } from "./logic.mjs";
 
+import { descriptionCandidates, sha256Hex, syncReferenceOf } from "./logic.mjs";
+
 const WEBHOOK_SECRET = "test-webhook-secret";
 const RAW_BODY = '{"event":"workitem.updated"}';
 const validSignature = createHmac("sha256", WEBHOOK_SECRET)
@@ -733,5 +735,102 @@ describe("dispatch", () => {
     ]);
 
     await assert.rejects(dispatch(repo, inputs, env, fetchFn), /422.*workflow_dispatch/);
+  });
+});
+
+// What the scheduled check reads and compares decides when a run that rewrites
+// the text of an issue is started.
+describe("descriptionCandidates", () => {
+  const REPO = "PACO-Interceptor/demo";
+  const PROJECT_ID = "project-1";
+  const NOW_MS = Date.parse("2026-12-17T12:00:00Z");
+  const config = {
+    repos: { [REPO]: PROJECT_ID, "PACO-Interceptor/not-listed": PROJECT_ID },
+    descriptionRepos: [REPO],
+  };
+
+  function workItem(overrides = {}) {
+    return {
+      id: "work-item-1",
+      project: PROJECT_ID,
+      external_source: "github",
+      external_id: `${REPO}#7`,
+      updated_at: "2026-12-17T11:55:00Z",
+      ...overrides,
+    };
+  }
+
+  it("takes a synced work item of a listed repository updated within the window", () => {
+    assert.deepEqual(descriptionCandidates([workItem()], config, NOW_MS), [
+      { repo: REPO, issueNumber: "7", workItem: workItem() },
+    ]);
+  });
+
+  it("takes one updated exactly at the start of the window", () => {
+    const atTheLimit = workItem({ updated_at: "2026-12-17T11:50:00Z" });
+    assert.equal(descriptionCandidates([atTheLimit], config, NOW_MS).length, 1);
+  });
+
+  const leftOut = [
+    ["updated before the window", { updated_at: "2026-12-17T11:49:59Z" }],
+    ["without a readable date", { updated_at: null }],
+    ["from elsewhere", { external_source: "jira" }],
+    ["without external_id", { external_id: null }],
+    ["of a comment id", { external_id: `${REPO}#7/comment/1` }],
+    ["of a repository that is not listed", { external_id: "PACO-Interceptor/not-listed#7" }],
+    ["of another project", { project: "project-2" }],
+  ];
+  for (const [name, overrides] of leftOut) {
+    it(`leaves out a work item ${name}`, () => {
+      assert.deepEqual(descriptionCandidates([workItem(overrides)], config, NOW_MS), []);
+    });
+  }
+
+  it("does not depend on the order of the list", () => {
+    const old = workItem({ id: "old", updated_at: "2026-12-01T00:00:00Z" });
+    assert.equal(descriptionCandidates([old, workItem()], config, NOW_MS).length, 1);
+  });
+
+  it("stops at 15 candidates and says so", (context) => {
+    const warning = context.mock.method(console, "warn", () => {});
+    const workItems = Array.from({ length: 16 }, (_, index) =>
+      workItem({ external_id: `${REPO}#${index + 1}` }));
+    assert.equal(descriptionCandidates(workItems, config, NOW_MS).length, 15);
+    assert.equal(warning.mock.callCount(), 1);
+  });
+});
+
+describe("syncReferenceOf", () => {
+  const reference = (workItemId, githubHash, planeHash) =>
+    `<!-- plane-sync work-item=${workItemId} github=${githubHash} plane=${planeHash} -->`;
+
+  it("reads the hashes of the reference of the work item", () => {
+    const body = `text\n\n---\nPlane work item: [X-1](u) ${reference("work-item-1", "aa11", "bb22")}`;
+    assert.deepEqual(syncReferenceOf(body, "work-item-1"), { githubHash: "aa11", planeHash: "bb22" });
+  });
+
+  it("takes the last one, because the footer is at the end", () => {
+    const body = `${reference("work-item-1", "aa11", "bb22")}\ntext\n${reference("work-item-1", "cc33", "dd44")}`;
+    assert.deepEqual(syncReferenceOf(body, "work-item-1"), { githubHash: "cc33", planeHash: "dd44" });
+  });
+
+  it("is null for the reference of another work item", () => {
+    assert.equal(syncReferenceOf(reference("work-item-2", "aa11", "bb22"), "work-item-1"), null);
+  });
+
+  for (const body of [null, "", "Plane work item: [X-1](u)"]) {
+    it(`is null without a reference (${JSON.stringify(body)})`, () => {
+      assert.equal(syncReferenceOf(body, "work-item-1"), null);
+    });
+  }
+});
+
+describe("sha256Hex", () => {
+  it("gives what sha256sum gives in the workflow, also with accents", async () => {
+    // printf %s 'Descripción añadida en Plane: ñandú, camión' | sha256sum
+    assert.equal(
+      await sha256Hex("Descripción añadida en Plane: ñandú, camión"),
+      "685c617a2146b27406a1a1564bb7cc2ac0133662346be6dde3e6d96df8dd4be4",
+    );
   });
 });
