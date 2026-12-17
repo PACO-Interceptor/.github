@@ -49,19 +49,21 @@ export default {
       return new Response(`Ignored: ${decision.ignore}`, { status: STATUS_OK });
     }
 
-    let someDispatchFailed = false;
-    for (const { repo, inputs } of decision.dispatches ?? [decision]) {
+    const dispatches = decision.dispatches ?? [decision];
+    let failedDispatchCount = 0;
+    for (const { repo, inputs } of dispatches) {
       try {
         // Wrapped: in Workers, `fetch` called with another `this` throws.
         await dispatch(repo, inputs, env, (...args) => fetch(...args));
       } catch (error) {
         console.error(`Could not start the workflow of ${repo}: ${error.message}`);
-        someDispatchFailed = true;
+        failedDispatchCount += 1;
       }
     }
-    if (someDispatchFailed) {
-      // 502 makes Plane retry, which covers a passing failure; repeating a
-      // dispatch is harmless because the workflow reads the current values.
+    // 502 makes Plane retry and, repeated, disable the webhook for every
+    // repository, so one broken repository among several must not cause it.
+    // Retrying is harmless because the workflow reads the current values.
+    if (failedDispatchCount === dispatches.length) {
       return new Response("Could not start the workflow", { status: STATUS_BAD_GATEWAY });
     }
     return new Response("Workflow started", { status: STATUS_ACCEPTED });
