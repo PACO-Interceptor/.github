@@ -263,13 +263,15 @@ export function isCommentEvent(payload) {
 
 /**
  * Reads from a comment delivery what is needed to route it. Read tolerantly: a
- * deletion brings the comment in `previous_attributes`, and the comment comes
- * inside `data.comment` next to the id of its work item, or flat.
+ * deletion brings the comment in `previous_attributes` and its work item in `data`,
+ * so `data` is only the comment if it names a work item. Otherwise the comment
+ * comes inside `data.comment` next to the id of its work item.
  */
 function readComment(payload) {
   const data = payload.data ?? {};
   const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
-  const isFlatInData = Object.keys(data).length > 0;
+  const isFlatInData = ["issue_id", "issue", "work_item_id", "work_item"]
+    .some((key) => data[key] !== undefined);
   const comment = data.comment ?? previousAttributes.comment ??
     (isFlatInData ? data : previousAttributes);
   return {

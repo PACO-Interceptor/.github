@@ -447,6 +447,50 @@ describe("decideCommentDispatches", () => {
     );
   });
 
+  /** A deletion as Plane sends it: `data` is the work item and the comment comes before it. */
+  function realDeletion(comment = {}) {
+    return {
+      event: "workitem.comment.deleted",
+      data: {
+        id: "work-item-1",
+        name: "a work item",
+        state_id: "state-1",
+        label_ids: ["label-1"],
+        project_id: "project-1",
+        external_source: "github",
+        external_id: `${DEMO_REPO}#7`,
+        updated_by_id: "sync-user",
+        sequence_id: 7,
+      },
+      previous_attributes: {
+        id: "comment-1",
+        access: "INTERNAL",
+        actor_id: "a-person",
+        issue_id: "work-item-1",
+        project_id: "project-1",
+        deleted_at: "2026-12-17T10:00:00Z",
+        external_id: null,
+        external_source: null,
+        created_by_id: "a-person",
+        deleted_by_id: "a-person",
+        ...comment,
+      },
+    };
+  }
+
+  it("reads a deleted comment when data is its work item, synced from GitHub", () => {
+    assert.deepEqual(
+      decideCommentDispatches(realDeletion(), config),
+      expectedFor([DEMO_REPO, SECOND_REPO], { comment: "comment-1" }),
+    );
+  });
+
+  it("ignores the deletion of a comment copied from GitHub", () => {
+    const decision = decideCommentDispatches(realDeletion({ external_source: "github" }), config);
+    assert.deepEqual(Object.keys(decision), ["ignore"]);
+    assert.match(decision.ignore, /copied from GitHub/);
+  });
+
   it("reads a comment that comes flat in data", () => {
     const payload = {
       event: "workitem.comment.created",

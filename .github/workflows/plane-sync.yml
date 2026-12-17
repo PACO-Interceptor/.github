@@ -2328,7 +2328,8 @@ jobs:
             if [ -n "$copy" ] || [ "$(jq 'length' <<<"$page")" -lt "$comments_per_page" ]; then break; fi
           done
 
-          if [ "$comment" = "{}" ]; then
+          # A deleted comment is a 404, or still readable with the date it was deleted.
+          if [ "$comment" = "{}" ] || jq -e '.deleted_at != null' <<<"$comment" > /dev/null; then
             if [ -n "$copy" ]; then
               gh api --method DELETE "repos/${GH_REPO}/issues/comments/$(jq -r '.id' <<<"$copy")" > /dev/null
               echo "Deleted the copy of the comment from ${external_id}."
