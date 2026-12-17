@@ -6,6 +6,7 @@ import { createHmac, generateKeyPairSync, verify } from "node:crypto";
 import { describe, it } from "node:test";
 
 import {
+  decideCommentDispatches,
   decideDispatch,
   dispatch,
   githubAppJwt,
@@ -178,7 +179,7 @@ describe("decideDispatch", () => {
     ["null previous_attributes", { previous_attributes: null }, /state/],
     ["an empty previous_attributes string", { previous_attributes: "{}" }, /state/],
     ["an unreadable previous_attributes string", { previous_attributes: "{" }, /state/],
-    ["a change of another field", { previous_attributes: { priority: "none" } }, /state/],
+    ["a change of another field", { previous_attributes: { estimate_point: null } }, /state/],
     ["a work item from elsewhere", { data: { external_source: null } }, /not synced/],
     ["no external_id", { data: { external_id: null } }, /external_id/],
     ["an external_id without number", { data: { external_id: REPO } }, /external_id/],
@@ -203,6 +204,328 @@ describe("decideDispatch", () => {
       config,
     );
     assert.match(decision.ignore, /not synced/);
+  });
+});
+
+// These filters are what keeps a work item from getting an issue twice or in the
+// wrong repository.
+describe("decideDispatch with repository labels", () => {
+  const DEMO_REPO = "PACO-Interceptor/demo";
+  const OTHER_REPO = "PACO-Interceptor/other";
+  const PROJECT_ID = "project-1";
+  const OTHER_PROJECT_ID = "project-2";
+  const DEMO_LABEL = "00000000-0000-4000-8000-0000000000d1";
+  const SECOND_LABEL = "00000000-0000-4000-8000-0000000000d2";
+  const PLAIN_LABEL = "00000000-0000-4000-8000-0000000000d3";
+  const config = {
+    repos: { [DEMO_REPO]: PROJECT_ID, [OTHER_REPO]: PROJECT_ID },
+    githubSyncUserId: "sync-user",
+    repositoryLabels: { [DEMO_LABEL]: DEMO_REPO },
+  };
+  const configWithTwoLabels = {
+    ...config,
+    repositoryLabels: { [DEMO_LABEL]: DEMO_REPO, [SECOND_LABEL]: "PACO-Interceptor/not-in-repos" },
+  };
+
+  function unsynced({ data = {}, ...topLevel } = {}) {
+    return {
+      event: "workitem.created",
+      ...topLevel,
+      data: {
+        id: "work-item-1",
+        project_id: PROJECT_ID,
+        external_source: null,
+        external_id: null,
+        labels: [DEMO_LABEL, PLAIN_LABEL],
+        created_by_id: "a-person",
+        updated_by_id: null,
+        ...data,
+      },
+    };
+  }
+
+  function updated(previousAttributes, data = {}) {
+    return unsynced({
+      event: "workitem.updated",
+      previous_attributes: previousAttributes,
+      data: { updated_by_id: "a-person", ...data },
+    });
+  }
+
+  function assertCreates(payload, usedConfig = config) {
+    const { repo, inputs } = decideDispatch(payload, usedConfig);
+    assert.equal(repo, DEMO_REPO);
+    const { previous_values: previousValues, ...otherInputs } = inputs;
+    assert.deepEqual(otherInputs, {
+      work_item_id: "work-item-1",
+      issue_number: "0",
+      plane_user_id: "a-person",
+    });
+    assert.deepEqual(JSON.parse(previousValues), {
+      create_issue: DEMO_LABEL,
+      repository_labels: Object.keys(usedConfig.repositoryLabels),
+    });
+  }
+
+  it("creates the issue of a new work item with the label of a repository", () => {
+    assertCreates(unsynced());
+  });
+
+  it("creates the issue of an old work item when the label is put on it", () => {
+    assertCreates(updated({ label_ids: [] }));
+  });
+
+  it("creates the issue of a work item without one when it is reopened", () => {
+    assertCreates(updated({ state_id: "done" }));
+  });
+
+  it("reads the labels when they come as objects", () => {
+    assertCreates(unsynced({ data: { labels: [{ id: DEMO_LABEL }] } }));
+  });
+
+  it("reads the labels when they come as label_ids", () => {
+    assertCreates(unsynced({ data: { labels: undefined, label_ids: [DEMO_LABEL] } }));
+  });
+
+  const ignoredCases = [
+    ["two repository labels", unsynced({ data: { labels: [DEMO_LABEL, SECOND_LABEL] } }), configWithTwoLabels, /exactly one/],
+    ["no repository label", unsynced({ data: { labels: [PLAIN_LABEL] } }), config, /exactly one/],
+    ["no labels at all", unsynced({ data: { labels: undefined } }), config, /exactly one/],
+    ["an external_id of the old integration", unsynced({ data: { external_id: "123456" } }), config, /event|not synced/],
+    ["an external_source that is set", unsynced({ data: { external_source: "jira" } }), config, /event|not synced/],
+    ["a work item created by GitHub Sync", unsynced({ data: { created_by_id: "sync-user" } }), config, /GitHub Sync/],
+    ["a label put by GitHub Sync", updated({ label_ids: [] }, { updated_by_id: "sync-user" }), config, /GitHub Sync/],
+    ["a repository that is not in REPOS", unsynced(), { ...config, repos: { [OTHER_REPO]: PROJECT_ID } }, /not enabled/],
+    ["a work item of another project", unsynced({ data: { project_id: OTHER_PROJECT_ID } }), config, /project/],
+    ["an update of neither the labels nor the state", updated({ name: "old title" }), config, /neither/],
+    ["an update without previous_attributes", updated(undefined), config, /neither/],
+  ];
+  for (const [name, payload, usedConfig, reason] of ignoredCases) {
+    it(`does not create an issue for ${name}`, () => {
+      const decision = decideDispatch(payload, usedConfig);
+      assert.deepEqual(Object.keys(decision), ["ignore"]);
+      assert.match(decision.ignore, reason);
+    });
+  }
+
+  function syncedWith(repo, previousAttributes) {
+    return updated(previousAttributes, { external_source: "github", external_id: `${repo}#7` });
+  }
+
+  it("says which labels are repository labels when the labels of a synced work item change", () => {
+    const { inputs } = decideDispatch(syncedWith(DEMO_REPO, { label_ids: [] }), config);
+    assert.equal(inputs.issue_number, "7");
+    assert.deepEqual(JSON.parse(inputs.previous_values), {
+      labels: [],
+      repository_labels: [DEMO_LABEL],
+    });
+  });
+
+  it("leaves out of repository_labels the labels of repositories of another project", () => {
+    const usedConfig = {
+      ...config,
+      repos: { ...config.repos, "PACO-Interceptor/elsewhere": OTHER_PROJECT_ID },
+      repositoryLabels: { [DEMO_LABEL]: DEMO_REPO, [SECOND_LABEL]: "PACO-Interceptor/elsewhere" },
+    };
+    const { inputs } = decideDispatch(syncedWith(DEMO_REPO, { label_ids: [] }), usedConfig);
+    assert.deepEqual(JSON.parse(inputs.previous_values).repository_labels, [DEMO_LABEL]);
+  });
+
+  const issueFieldCases = [
+    ["the priority", { priority: "none" }, { priority: true }],
+    ["the start date", { start_date: null }, { start_date: true }],
+    ["the due date", { target_date: "2026-12-01" }, { target_date: true }],
+  ];
+  for (const [name, previousAttributes, expectedPreviousValues] of issueFieldCases) {
+    it(`says that ${name} of a synced work item changed`, () => {
+      const { inputs } = decideDispatch(syncedWith(DEMO_REPO, previousAttributes), config);
+      assert.equal(inputs.issue_number, "7");
+      assert.deepEqual(JSON.parse(inputs.previous_values), expectedPreviousValues);
+    });
+
+    it(`ignores a change of ${name} in a repository that is not in the variable`, () => {
+      assert.match(
+        decideDispatch(syncedWith(OTHER_REPO, previousAttributes), config).ignore,
+        /synced field/,
+      );
+    });
+  }
+
+  // The switch: a repository that is not in the variable gets what it got before.
+  const unchangedCases = [
+    ["a state change", { state_id: "old-state" }],
+    ["a label change", { label_ids: [PLAIN_LABEL] }],
+  ];
+  for (const [name, previousAttributes] of unchangedCases) {
+    it(`sends exactly the same inputs as without the variable for ${name} of another repository`, () => {
+      const payload = syncedWith(OTHER_REPO, previousAttributes);
+      const { repositoryLabels, ...configWithoutVariable } = config;
+      assert.deepEqual(
+        decideDispatch(payload, config),
+        decideDispatch(payload, configWithoutVariable),
+      );
+      assert.doesNotMatch(JSON.stringify(decideDispatch(payload, config)), /repository_labels/);
+    });
+  }
+});
+
+describe("decideCommentDispatches", () => {
+  const DEMO_REPO = "PACO-Interceptor/demo";
+  const SECOND_REPO = "PACO-Interceptor/second";
+  const config = {
+    repos: {
+      [DEMO_REPO]: "project-1",
+      [SECOND_REPO]: "project-1",
+      "PACO-Interceptor/without-label": "project-1",
+      "PACO-Interceptor/elsewhere": "project-2",
+    },
+    githubSyncUserId: "sync-user",
+    repositoryLabels: {
+      "label-1": DEMO_REPO,
+      "label-2": SECOND_REPO,
+      "label-3": "PACO-Interceptor/elsewhere",
+    },
+  };
+
+  /** A delivery with the shape Plane documents; `comment` overrides keys of the comment. */
+  function commentEvent(action, comment = {}) {
+    return {
+      event: `workitem.comment.${action}`,
+      data: {
+        id: "work-item-1",
+        comment: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person", ...comment },
+      },
+    };
+  }
+
+  function expectedFor(repos, previousValues) {
+    return {
+      dispatches: repos.map((repo) => ({
+        repo,
+        inputs: {
+          work_item_id: "work-item-1",
+          issue_number: "0",
+          plane_user_id: "a-person",
+          previous_values: JSON.stringify(previousValues),
+        },
+      })),
+    };
+  }
+
+  const allLabelledRepos = [DEMO_REPO, SECOND_REPO, "PACO-Interceptor/elsewhere"];
+
+  it("asks every repository with a label, because the delivery does not name the project", () => {
+    assert.deepEqual(
+      decideCommentDispatches(commentEvent("created"), config),
+      expectedFor(allLabelledRepos, { comment: "comment-1", created: true }),
+    );
+  });
+
+  it("asks only the repositories of the project when the delivery names it", () => {
+    assert.deepEqual(
+      decideCommentDispatches(commentEvent("created", { project_id: "project-1" }), config),
+      expectedFor([DEMO_REPO, SECOND_REPO], { comment: "comment-1", created: true }),
+    );
+  });
+
+  it("does not say that an edited comment was created", () => {
+    assert.deepEqual(
+      decideCommentDispatches(commentEvent("updated"), config),
+      expectedFor(allLabelledRepos, { comment: "comment-1" }),
+    );
+  });
+
+  it("reads a deleted comment from previous_attributes", () => {
+    const payload = {
+      event: "workitem.comment.deleted",
+      data: {},
+      previous_attributes: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person" },
+    };
+    assert.deepEqual(
+      decideCommentDispatches(payload, config),
+      expectedFor(allLabelledRepos, { comment: "comment-1" }),
+    );
+  });
+
+  /** A deletion as Plane sends it: `data` is the work item and the comment comes before it. */
+  function realDeletion(comment = {}) {
+    return {
+      event: "workitem.comment.deleted",
+      data: {
+        id: "work-item-1",
+        name: "a work item",
+        state_id: "state-1",
+        label_ids: ["label-1"],
+        project_id: "project-1",
+        external_source: "github",
+        external_id: `${DEMO_REPO}#7`,
+        updated_by_id: "sync-user",
+        sequence_id: 7,
+      },
+      previous_attributes: {
+        id: "comment-1",
+        access: "INTERNAL",
+        actor_id: "a-person",
+        issue_id: "work-item-1",
+        project_id: "project-1",
+        deleted_at: "2026-12-17T10:00:00Z",
+        external_id: null,
+        external_source: null,
+        created_by_id: "a-person",
+        deleted_by_id: "a-person",
+        ...comment,
+      },
+    };
+  }
+
+  it("reads a deleted comment when data is its work item, synced from GitHub", () => {
+    assert.deepEqual(
+      decideCommentDispatches(realDeletion(), config),
+      expectedFor([DEMO_REPO, SECOND_REPO], { comment: "comment-1" }),
+    );
+  });
+
+  it("ignores the deletion of a comment copied from GitHub", () => {
+    const decision = decideCommentDispatches(realDeletion({ external_source: "github" }), config);
+    assert.deepEqual(Object.keys(decision), ["ignore"]);
+    assert.match(decision.ignore, /copied from GitHub/);
+  });
+
+  it("reads a comment that comes flat in data", () => {
+    const payload = {
+      event: "workitem.comment.created",
+      data: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person" },
+    };
+    assert.deepEqual(
+      decideCommentDispatches(payload, config),
+      expectedFor(allLabelledRepos, { comment: "comment-1", created: true }),
+    );
+  });
+
+  // Without these two the copy of a GitHub comment would come back to GitHub.
+  const ignoredCases = [
+    ["a comment copied from GitHub", commentEvent("created", { external_source: "github" }), config, /copied from GitHub/],
+    ["a comment of GitHub Sync", commentEvent("created", { actor_id: "sync-user" }), config, /GitHub Sync/],
+    ["a comment of a project without labelled repositories", commentEvent("created", { project_id: "project-3" }), config, /REPOSITORY_LABELS/],
+    ["a comment without REPOSITORY_LABELS", commentEvent("created"), { repos: config.repos, githubSyncUserId: "sync-user" }, /REPOSITORY_LABELS/],
+  ];
+  for (const [name, payload, usedConfig, reason] of ignoredCases) {
+    it(`ignores ${name}`, () => {
+      const decision = decideCommentDispatches(payload, usedConfig);
+      assert.deepEqual(Object.keys(decision), ["ignore"]);
+      assert.match(decision.ignore, reason);
+    });
+  }
+
+  it("says which keys came, and none of their values, when the ids cannot be read", () => {
+    const payload = {
+      event: "workitem.comment.deleted",
+      data: {},
+      previous_attributes: { id: "comment-1", comment_stripped: "private text" },
+    };
+    const { ignore } = decideCommentDispatches(payload, config);
+    assert.match(ignore, /comment_stripped/);
+    assert.doesNotMatch(ignore, /private text/);
   });
 });
 

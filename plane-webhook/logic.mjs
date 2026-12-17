@@ -8,11 +8,18 @@ const WORKFLOW_FILE = "plane-sync.yml";
 const WORKFLOW_REF = "main";
 
 const WORK_ITEM_UPDATED_EVENT = "workitem.updated";
+const WORK_ITEM_CREATED_EVENT = "workitem.created";
+// Sent as `issue_number`: the workflow finds or creates the issue from the work
+// item. It is a value of an input that callers already declare.
+const ISSUE_NUMBER_FROM_WORK_ITEM = "0";
 // Keys of `previous_attributes` as Plane names them.
 const STATE_ATTRIBUTE = "state_id";
 const NAME_ATTRIBUTE = "name";
 // Lists of ids, by the key they get in the input `previous_values`.
 const ID_LIST_ATTRIBUTES = { assignees: "assignee_ids", labels: "label_ids" };
+// The organization's issue fields, named as Plane names them. Only sent for
+// repositories that have a repository label.
+const ISSUE_FIELD_ATTRIBUTES = ["priority", "start_date", "target_date"];
 const SYNCED_EXTERNAL_SOURCE = "github";
 // The number must end the id: comments synced to Plane have longer ids.
 const ISSUE_EXTERNAL_ID_PATTERN = new RegExp(
@@ -108,13 +115,85 @@ function previousValuesOfSyncedFields(previousAttributes) {
 }
 
 /**
- * Decides what a webhook delivery asks for.
+ * Ids of the labels that stand for a repository and can be on a work item of
+ * `projectId`: all of them, but the ones of a repository of another project.
+ */
+function repositoryLabelIdsOf(projectId, config) {
+  return Object.entries(config.repositoryLabels ?? {})
+    .filter(([, repo]) => !Object.hasOwn(config.repos, repo) || config.repos[repo] === projectId)
+    .map(([labelId]) => labelId);
+}
+
+/** Says whether something new is enabled for `repo`, that is, a label stands for it. */
+function hasRepositoryLabel(repo, config) {
+  return Object.values(config.repositoryLabels ?? {}).includes(repo);
+}
+
+/**
+ * Decides whether a delivery about a work item without issue asks for one.
+ * Returns `{repo, inputs}` or `{ignore: reason}`, like `decideDispatch`.
+ */
+function decideIssueCreation(payload, config) {
+  const workItem = payload.data;
+  if (payload.event === WORK_ITEM_UPDATED_EVENT) {
+    const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+    const mayNowAskForIssue = [ID_LIST_ATTRIBUTES.labels, STATE_ATTRIBUTE]
+      .some((attribute) => Object.hasOwn(previousAttributes, attribute));
+    if (!mayNowAskForIssue) return { ignore: "neither the labels nor the state changed" };
+  }
+  // Read tolerantly: Plane names this list differently in different answers.
+  const labels = workItem.label_ids ?? workItem.labels;
+  const labelIds = Array.isArray(labels) ? labels.map((item) => String(item?.id ?? item)) : [];
+  const mappedLabelIds = Object.keys(config.repositoryLabels)
+    .filter((labelId) => labelIds.includes(labelId));
+  if (mappedLabelIds.length !== 1) {
+    return { ignore: "the work item does not have exactly one repository label" };
+  }
+  const [labelId] = mappedLabelIds;
+  const repo = config.repositoryLabels[labelId];
+  if (!Object.hasOwn(config.repos, repo)) {
+    return { ignore: "the repository is not enabled in REPOS" };
+  }
+  if (config.repos[repo] !== workItem.project_id) {
+    return { ignore: "the work item is not in the project of its repository" };
+  }
+  const author = workItem.updated_by_id ?? workItem.created_by_id;
+  if (author === config.githubSyncUserId) {
+    return { ignore: "the change was written by GitHub Sync" };
+  }
+  return {
+    repo,
+    inputs: {
+      work_item_id: String(workItem.id),
+      issue_number: ISSUE_NUMBER_FROM_WORK_ITEM,
+      plane_user_id: String(author ?? ""),
+      previous_values: JSON.stringify({
+        create_issue: labelId,
+        repository_labels: repositoryLabelIdsOf(workItem.project_id, config),
+      }),
+    },
+  };
+}
+
+/**
+ * Decides what a webhook delivery about a work item asks for.
  *
  * @param payload Parsed body of the delivery.
- * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, githubSyncUserId}`
+ * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, githubSyncUserId,
+ *   repositoryLabels: {"<Plane label id>": "<owner>/<repo>"}}`. Without
+ *   `repositoryLabels`, or for a repository that no label stands for, only the
+ *   state, title, assignees and labels of synced work items are sent.
  * @returns `{repo, inputs}` for the workflow to start, or `{ignore: reason}`.
  */
 export function decideDispatch(payload, config) {
+  const isWorkItemEvent = payload.event === WORK_ITEM_UPDATED_EVENT ||
+    payload.event === WORK_ITEM_CREATED_EVENT;
+  const workItemHasNoExternalLink = payload.data &&
+    !payload.data.external_source && !payload.data.external_id;
+  const someLabelIsMapped = Object.keys(config.repositoryLabels ?? {}).length > 0;
+  if (isWorkItemEvent && workItemHasNoExternalLink && someLabelIsMapped) {
+    return decideIssueCreation(payload, config);
+  }
   if (payload.event !== WORK_ITEM_UPDATED_EVENT) {
     return { ignore: `event is not ${WORK_ITEM_UPDATED_EVENT}` };
   }
@@ -124,19 +203,27 @@ export function decideDispatch(payload, config) {
   }
   const stateChanged = Object.hasOwn(previousAttributes, STATE_ATTRIBUTE);
   const previousValues = previousValuesOfSyncedFields(previousAttributes);
-  const fieldsChanged = Object.keys(previousValues).length > 0;
-  if (!stateChanged && !fieldsChanged) {
-    return { ignore: "neither the state nor a synced field changed" };
+  // Whether these count is only known once the repository is.
+  const changedIssueFields = ISSUE_FIELD_ATTRIBUTES
+    .filter((attribute) => Object.hasOwn(previousAttributes, attribute));
+  const nothingSynced = { ignore: "neither the state nor a synced field changed" };
+  if (!stateChanged && Object.keys(previousValues).length === 0 && changedIssueFields.length === 0) {
+    return nothingSynced;
   }
   const workItem = payload.data;
   if (workItem?.external_source !== SYNCED_EXTERNAL_SOURCE) {
     return { ignore: "the work item is not synced from GitHub" };
   }
-  const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem.external_id ?? "");
+  const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem?.external_id ?? "");
   if (!match) {
     return { ignore: `external_id is not an issue of ${ORGANIZATION}` };
   }
   const [, repo, , issueNumber] = match;
+  if (hasRepositoryLabel(repo, config)) {
+    for (const attribute of changedIssueFields) previousValues[attribute] = true;
+  }
+  const fieldsChanged = Object.keys(previousValues).length > 0;
+  if (!stateChanged && !fieldsChanged) return nothingSynced;
   if (!Object.hasOwn(config.repos, repo)) {
     return { ignore: "the repository is not enabled in REPOS" };
   }
@@ -156,11 +243,90 @@ export function decideDispatch(payload, config) {
   // Left out when only the state changed: without it the workflow only closes or
   // reopens, and a caller that does not declare the input keeps working.
   if (fieldsChanged) {
+    if (previousValues.labels && hasRepositoryLabel(repo, config)) {
+      previousValues.repository_labels = repositoryLabelIdsOf(workItem.project_id, config);
+    }
     inputs.previous_values = JSON.stringify(
       stateChanged ? { ...previousValues, state: true } : previousValues,
     );
   }
   return { repo, inputs };
+}
+
+// Plane documents `workitem.comment.<action>`; the older names are accepted too.
+const COMMENT_EVENT_PATTERN = /^(workitem|work_item|issue)[._]comment/i;
+
+/** Says whether a delivery is about a comment of a work item. */
+export function isCommentEvent(payload) {
+  return COMMENT_EVENT_PATTERN.test(payload.event ?? "");
+}
+
+/**
+ * Reads from a comment delivery what is needed to route it. Read tolerantly: a
+ * deletion brings the comment in `previous_attributes` and its work item in `data`,
+ * so `data` is only the comment if it names a work item. Otherwise the comment
+ * comes inside `data.comment` next to the id of its work item.
+ */
+function readComment(payload) {
+  const data = payload.data ?? {};
+  const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+  const isFlatInData = ["issue_id", "issue", "work_item_id", "work_item"]
+    .some((key) => data[key] !== undefined);
+  const comment = data.comment ?? previousAttributes.comment ??
+    (isFlatInData ? data : previousAttributes);
+  return {
+    id: comment.id,
+    workItemId: comment.issue_id ?? comment.issue ?? comment.work_item_id ??
+      comment.work_item ?? (data.comment ? data.id : undefined),
+    projectId: comment.project_id ?? comment.project ?? data.project_id,
+    authorId: comment.actor_id ?? comment.actor ?? comment.created_by_id ?? comment.created_by,
+    externalSource: comment.external_source,
+  };
+}
+
+/**
+ * Decides what a webhook delivery about a comment asks for.
+ *
+ * @param payload Parsed body of the delivery.
+ * @param config As in `decideDispatch`.
+ * @returns `{dispatches: [{repo, inputs}]}`, one per repository that may have the
+ *   issue of the work item (the workflow finds out which), or `{ignore: reason}`.
+ */
+export function decideCommentDispatches(payload, config) {
+  const comment = readComment(payload);
+  if (!comment.id || !comment.workItemId) {
+    // Only the names of the keys: they show the real shape in the logs of the
+    // Worker without logging what somebody wrote.
+    const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+    const keys = {
+      data: Object.keys(payload.data ?? {}),
+      "data.comment": Object.keys(payload.data?.comment ?? {}),
+      previous_attributes: Object.keys(previousAttributes),
+    };
+    return { ignore: `the ids of the comment could not be read; keys: ${JSON.stringify(keys)}` };
+  }
+  if (comment.externalSource === SYNCED_EXTERNAL_SOURCE) {
+    return { ignore: "the comment was copied from GitHub" };
+  }
+  if (comment.authorId === config.githubSyncUserId) {
+    return { ignore: "the comment was written by GitHub Sync" };
+  }
+  const repos = Object.entries(config.repos)
+    .filter(([repo, projectId]) => hasRepositoryLabel(repo, config) &&
+      (comment.projectId === undefined || comment.projectId === projectId))
+    .map(([repo]) => repo);
+  if (repos.length === 0) {
+    return { ignore: "no repository of the project of the comment is in REPOSITORY_LABELS" };
+  }
+  const previousValues = { comment: String(comment.id) };
+  if (/created$/i.test(payload.event)) previousValues.created = true;
+  const inputs = {
+    work_item_id: String(comment.workItemId),
+    issue_number: ISSUE_NUMBER_FROM_WORK_ITEM,
+    plane_user_id: String(comment.authorId ?? ""),
+    previous_values: JSON.stringify(previousValues),
+  };
+  return { dispatches: repos.map((repo) => ({ repo, inputs })) };
 }
 
 function bytesToBase64Url(bytes) {
