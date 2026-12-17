@@ -28,6 +28,9 @@ name: Sync issues with Plane
 #   issue number 0): it creates the issue of that work item (seventh job). For
 #   the repositories with such a label, the sixth job also copies priority and dates.
 #   The same job copies the comments written in that work item to the issue.
+# - Description of a work item edited in Plane (same dispatch, started by the
+#   schedule of the Worker): the sixth job copies it to the text of the issue,
+#   unless the text was edited too.
 # - A job above failed: it opens an issue with the label `plane-sync-failure` in
 #   the calling repository, or comments on the one that is already open (last job).
 on:
@@ -250,6 +253,50 @@ env:
           end)
       | reduce .links[] as $link (.; .out += $link.text)
       | .out | gsub("\n{3,}"; "\n\n") | sub("\\A\\s+"; "") | sub("\\s+\\z"; "");
+
+    # From a link line: the id of the work item and the hashes of the last
+    # synced description, as {id, github, plane}, or null.
+    def sync_reference:
+      [match("<!-- plane-sync work-item=(?<id>[^ ]+) github=(?<github>[0-9a-f]+) plane=(?<plane>[0-9a-f]+) -->").captures
+       | map({(.name): .string}) | add]
+      | .[0] // null;
+
+    def hex_number:
+      "0123456789abcdef" as $digits
+      | reduce (ascii_downcase | split("")[]) as $digit (0; . * ($digits | length) + ($digits | index($digit)));
+
+    def named_html_entities: {amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u00a0"};
+
+    # In one pass, so that `&amp;lt;` becomes `&lt;` and not `<`.
+    def html_unescape:
+      gsub("&(?<entity>#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z]+);";
+        .entity as $entity
+        | if $entity | test("\\A#[xX]") then [$entity[2:] | hex_number] | implode
+          elif $entity | startswith("#") then [$entity[1:] | sub("\\A0+(?=[0-9])"; "") | tonumber] | implode
+          else named_html_entities[$entity] // "&\($entity);" end);
+
+    # The first paragraph of a description written by this workflow.
+    def description_header_pattern:
+      "\\A\\s*<p\\b[^>]*>(?:<[^>]*>)*(?:Opened by|Created from Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
+
+    # A description of Plane as the text of its issue. One written by this
+    # workflow has the original text of the issue, which is already Markdown, in
+    # its first <pre> (Plane's editor may add a <code> inside): that is taken as
+    # it is, and only what was added around it is translated.
+    def issue_text_of_description($members):
+      (. // "") as $html
+      | if $html | test(description_header_pattern) | not then plane_html_to_markdown($members)
+        else
+          ($html | sub(description_header_pattern; "")) as $rest
+          | ([$rest | match("<pre\\b[^>]*>(?:\\s*<code\\b[^>]*>)?([\\s\\S]*?)(?:</code>\\s*)?</pre>")] | .[0]) as $block
+          | if $block == null then $rest | plane_html_to_markdown($members)
+            else
+              [ ($rest[0:$block.offset] | plane_html_to_markdown($members)),
+                ($block.captures[0].string | gsub("<br\\b[^>]*>"; "\n") | gsub("<[^>]*>"; "") | html_unescape),
+                ($rest[$block.offset + $block.length:] | plane_html_to_markdown($members)) ]
+              | map(select(test("\\S"))) | join("\n\n")
+            end
+        end;
 
     # Ids of the organization's issue fields `Priority`, `Start date` and `Target
     # date`, by the name Plane gives them. They are written here because listing
@@ -1673,11 +1720,12 @@ jobs:
           if ! jq -es --arg uuid "$uuid_pattern" '
             length == 1 and (.[0] | type == "object" and all(to_entries[];
               if .key == "name" or .key == "state" or .key == "priority"
-                 or .key == "start_date" or .key == "target_date" then .value == true
+                 or .key == "start_date" or .key == "target_date"
+                 or .key == "description" or .key == "resync" then .value == true
               elif .key == "assignees" or .key == "labels" or .key == "repository_labels" then
                 .value | type == "array" and all(.[]; type == "string" and test($uuid))
               else false end))' <<<"$PREVIOUS_VALUES" > /dev/null; then
-            echo "::error::previous_values must be a JSON object with no keys but name, state, priority, start_date and target_date (true) and assignees, labels and repository_labels (lists of ids)."
+            echo "::error::previous_values must be a JSON object with no keys but name, state, priority, start_date, target_date, description and resync (true) and assignees, labels and repository_labels (lists of ids)."
             exit 1
           fi
 
@@ -1914,6 +1962,145 @@ jobs:
               fi
             done
           fi
+
+      - name: Copy the description of the work item to the issue
+        if: contains(inputs.previous_values, '"description"')
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Inputs can be typed by anyone allowed to run workflows, and the
+          # description is untrusted: none of it goes inside the script.
+          WORK_ITEM_ID: ${{ inputs.work_item_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+          PREVIOUS_VALUES: ${{ inputs.previous_values }}
+        run: |
+          set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
+
+          # previous_values was validated by the previous step.
+          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          issue_number_pattern='^[1-9][0-9]*$'
+          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
+            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
+            exit 1
+          fi
+
+          printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+          issue_path="repos/${GH_REPO}/issues/${ISSUE_NUMBER}"
+
+          # Same function as in the first job (a step cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          work_item=$(plane "${plane_project_url}/work-items/${WORK_ITEM_ID}/")
+          if ! jq -e --arg external_id "$external_id" \
+            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
+            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
+            exit 1
+          fi
+          # A missing description read as an empty one would delete the text of the issue.
+          if ! jq -e '.description_html | type == "string"' <<<"$work_item" > /dev/null; then
+            echo "::error::Plane did not return the description of the work item."
+            exit 1
+          fi
+
+          # With a resync Plane wins: the text of the issue is replaced even if it
+          # was edited, or nothing says what was last synced.
+          is_resync=$(jq 'has("resync")' <<<"$PREVIOUS_VALUES")
+
+          issue=$(gh api "$issue_path")
+          parts=$(jq -c -L "$RUNNER_TEMP" 'include "plane"; .body | split_issue_body' <<<"$issue")
+          reference=$(jq -c -L "$RUNNER_TEMP" 'include "plane"; .line | sync_reference' <<<"$parts")
+          reference_work_item_id=$(jq -r '.id // empty' <<<"$reference")
+          plane_hash=$(jq -j '.description_html' <<<"$work_item" | sha256sum | cut -d ' ' -f 1)
+          github_hash=$(jq -j -L "$RUNNER_TEMP" 'include "plane"; .text | normalized_text' <<<"$parts" | sha256sum | cut -d ' ' -f 1)
+          synced_plane_hash=""
+          synced_github_hash=""
+          if [ "$reference_work_item_id" = "$WORK_ITEM_ID" ]; then
+            synced_plane_hash=$(jq -r '.plane' <<<"$reference")
+            synced_github_hash=$(jq -r '.github' <<<"$reference")
+          fi
+
+          if [ "$plane_hash" = "$synced_plane_hash" ] && [ "$github_hash" = "$synced_github_hash" ]; then
+            echo "The description of the work item and the text of ${external_id} are the ones last synced: nothing is copied."
+            exit 0
+          fi
+          if [ "$is_resync" != "true" ]; then
+            if [ -z "$synced_plane_hash" ]; then
+              echo "::warning::${external_id} has no reference of the last synced description of its work item: the description is not copied."
+              exit 0
+            fi
+            if [ "$plane_hash" = "$synced_plane_hash" ]; then
+              echo "The description of the work item of ${external_id} is the one last synced: nothing is copied."
+              exit 0
+            fi
+            if [ "$github_hash" != "$synced_github_hash" ]; then
+              echo "::warning::The text of ${external_id} was edited on GitHub after the last sync: the description is not copied to it."
+              exit 0
+            fi
+          fi
+
+          # The names are tag names typed by nobody, but they come from Plane.
+          lost_parts=$(jq -r -L "$RUNNER_TEMP" 'include "plane"; .description_html | untranslatable_parts | join(", ")' <<<"$work_item" | sed 's/::/: :/g')
+          if [ -n "$lost_parts" ]; then
+            echo "::warning::The description of the work item of ${external_id} has parts that an issue cannot show (${lost_parts}): it is not copied."
+            exit 0
+          fi
+          link_is_misplaced=$(jq -r --argjson parts "$parts" \
+            '$parts.line == "" and (.body // "" | test("Plane work item: \\["))' <<<"$issue")
+          if [ "$link_is_misplaced" = "true" ]; then
+            echo "::warning::The link to the work item is not at the end of the text of ${external_id}: the description is not copied."
+            exit 0
+          fi
+
+          project_identifier=$(plane "${plane_project_url}/" | jq -r '.identifier // empty')
+          if [ -z "$project_identifier" ]; then
+            echo "::error::Plane did not return the project identifier."
+            exit 1
+          fi
+          members=$(plane "${plane_project_url}/project-members/")
+          text=$(jq -r -L "$RUNNER_TEMP" --argjson members "$members" 'include "plane"; .description_html | issue_text_of_description($members)' <<<"$work_item")
+          new_github_hash=$(jq -jn -L "$RUNNER_TEMP" --arg text "$text" 'include "plane"; $text | normalized_text' | sha256sum | cut -d ' ' -f 1)
+          plane_key="${project_identifier}-$(jq -r '.sequence_id' <<<"$work_item")"
+          plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
+
+          # Read again right before writing: an edit made while this run was
+          # working is not overwritten, and the rest of the footer is kept.
+          issue_now=$(gh api "$issue_path")
+          new_body=$(jq -c -L "$RUNNER_TEMP" --argjson before "$parts" \
+            --arg text "$text" --arg key "$plane_key" --arg url "$plane_url" --arg work_item_id "$WORK_ITEM_ID" \
+            --arg github_hash "$new_github_hash" --arg plane_hash "$plane_hash" '
+            include "plane";
+            (.body | split_issue_body) as $now
+            | if ($now.text | normalized_text) != ($before.text | normalized_text) then empty
+              else {body: issue_body_of($text; $now.details; link_line($key; $url; $work_item_id; $github_hash; $plane_hash))}
+              end' <<<"$issue_now")
+          if [ -z "$new_body" ]; then
+            echo "::warning::The text of ${external_id} was edited while this run was working: the description is not copied."
+            exit 0
+          fi
+          # With the token of the run, so that the edit starts no workflow.
+          gh api --method PATCH "$issue_path" --input - <<<"$new_body" > /dev/null
+          echo "Copied the description of the work item to ${external_id}."
 
   apply-plane-work-item:
     # A dispatch with the issue number 0: the issue is not known yet, so it is
