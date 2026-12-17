@@ -31,6 +31,9 @@ name: Sync issues with Plane
 # - Description of a work item edited in Plane (same dispatch, started by the
 #   schedule of the Worker): the sixth job copies it to the text of the issue,
 #   unless the text was edited too.
+# - Label `resync` put on a work item (same dispatch): the sixth job copies all of
+#   the above and the comments that are missing, Plane winning, and a job after
+#   it removes the label.
 # - A job above failed: it opens an issue with the label `plane-sync-failure` in
 #   the calling repository, or comments on the one that is already open (last job).
 on:
@@ -321,6 +324,11 @@ env:
       ((.actor // .created_by) | if type == "object" then .id else . end) as $id
       | ([$members | .. | objects | select(.id == $id) | .display_name // empty] | .[0] // "")
       | without_mentions | gsub("<"; "&lt;") | gsub("\\s+"; " ") | if . == "" then "Someone" else . end;
+
+    # The body of the copy of a comment of Plane, ending with the marker it is found by.
+    def plane_comment_body($members; $url; $marker):
+      "**\(comment_author($members))** commented in [Plane](\($url)):\n\n"
+      + (.comment_html | plane_html_to_markdown($members)) + "\n\n" + $marker;
 
 jobs:
   create:
@@ -1880,6 +1888,8 @@ jobs:
           fi
 
           if changed labels; then
+            # Asks the sync for something: it is not a label of the issue.
+            resync_label="resync"
             # What `gh label create` accepts as a colour, once the `#` is gone.
             label_color_pattern='^[0-9a-fA-F]{6}$'
 
@@ -1924,6 +1934,7 @@ jobs:
                 continue
               fi
               name=$(jq -r '.name' <<<"$label")
+              if [ "${name,,}" = "$resync_label" ]; then continue; fi
               label_path="repos/${GH_REPO}/labels/$(url_encoded "$name")"
               lookup_status=0
               (gh_api_unless_missing "$label_path") || lookup_status=$?
@@ -1951,6 +1962,7 @@ jobs:
                 continue
               fi
               name=$(jq -r '.name' <<<"$label")
+              if [ "${name,,}" = "$resync_label" ]; then continue; fi
               removal_status=0
               (gh_api_unless_missing --method DELETE "${issue_path}/labels/$(url_encoded "$name")") || removal_status=$?
               if [ "$removal_status" = 0 ]; then
@@ -2101,6 +2113,223 @@ jobs:
           # With the token of the run, so that the edit starts no workflow.
           gh api --method PATCH "$issue_path" --input - <<<"$new_body" > /dev/null
           echo "Copied the description of the work item to ${external_id}."
+
+      - name: Copy the comments of the work item that the issue is missing
+        if: contains(inputs.previous_values, '"resync"')
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          # Inputs can be typed by anyone allowed to run workflows, and the text
+          # of the comments is untrusted: none of it goes inside the script.
+          WORK_ITEM_ID: ${{ inputs.work_item_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
+
+          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          issue_number_pattern='^[1-9][0-9]*$'
+          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
+            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
+            exit 1
+          fi
+
+          printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          work_item_url="${plane_project_url}/work-items/${WORK_ITEM_ID}/"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+          issue_path="repos/${GH_REPO}/issues/${ISSUE_NUMBER}"
+
+          # Same function as in the first job (a step cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          work_item=$(plane "$work_item_url")
+          if ! jq -e --arg external_id "$external_id" \
+            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
+            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
+            exit 1
+          fi
+
+          # Both lists are read whole before anything is posted: with a part of
+          # either one, a comment would be left out or posted twice.
+          max_pages=10
+          comments_per_page=100
+
+          comments_file=$(mktemp)
+          cursor=""
+          for ((page_number = 1; page_number <= max_pages; page_number++)); do
+            query=(--data-urlencode "per_page=${comments_per_page}")
+            if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+            page=$(plane --get "${query[@]}" "${work_item_url}comments/")
+            jq -c '(if type == "array" then . else .results end)[]' <<<"$page" >> "$comments_file"
+            cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+            if [ -z "$cursor" ]; then break; fi
+          done
+          if [ -n "$cursor" ]; then
+            echo "::error::The work item of ${external_id} has more comments than a resync reads: none is copied."
+            exit 1
+          fi
+
+          # What the issue already has: the copies posted by the token of a run,
+          # and the comments that went into its text when it was created.
+          issue=$(gh api "$issue_path")
+          markers=$(jq -r '.body // "" | scan("<!-- plane-comment-before=[^ ]+ -->")' <<<"$issue")
+          for ((page_number = 1; page_number <= max_pages; page_number++)); do
+            page=$(gh api "${issue_path}/comments?per_page=${comments_per_page}&page=${page_number}")
+            page_markers=$(jq -r '.[] | select(.user.login == "github-actions[bot]") | .body // "" | scan("<!-- plane-comment=[^ ]+ -->")' <<<"$page")
+            markers+=$'\n'"$page_markers"
+            page_length=$(jq 'length' <<<"$page")
+            if [ "$page_length" -lt "$comments_per_page" ]; then break; fi
+          done
+          if [ "$page_length" -ge "$comments_per_page" ]; then
+            echo "::error::${external_id} has more comments than a resync reads: none is copied."
+            exit 1
+          fi
+
+          missing_ids=$(jq -rs '
+            map(select(.external_source != "github" and .deleted_at == null))
+            | sort_by(.created_at) | .[].id' "$comments_file")
+          if [ -z "$missing_ids" ]; then
+            echo "The work item of ${external_id} has no comments written in Plane."
+            exit 0
+          fi
+
+          project_identifier=$(plane "${plane_project_url}/" | jq -r '.identifier // empty')
+          if [ -z "$project_identifier" ]; then
+            echo "::error::Plane did not return the project identifier."
+            exit 1
+          fi
+          members=$(plane "${plane_project_url}/project-members/")
+          plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${project_identifier}-$(jq -r '.sequence_id' <<<"$work_item")/"
+
+          for comment_id in $missing_ids; do
+            marker="<!-- plane-comment=${comment_id} -->"
+            if grep -qxF -e "$marker" -e "<!-- plane-comment-before=${comment_id} -->" <<<"$markers"; then
+              continue
+            fi
+            comment=$(jq -cs --arg id "$comment_id" 'map(select(.id == $id)) | .[0]' "$comments_file")
+            if ! jq -e '.comment_html | type == "string"' <<<"$comment" > /dev/null; then
+              echo "::error::Plane did not return the text of a comment of the work item of ${external_id}."
+              exit 1
+            fi
+            new_comment=$(jq -c -L "$RUNNER_TEMP" --argjson members "$members" --arg url "$plane_url" --arg marker "$marker" '
+              include "plane";
+              {body: plane_comment_body($members; $url; $marker)}' <<<"$comment")
+            gh api --method POST "${issue_path}/comments" --input - <<<"$new_comment" > /dev/null
+            echo "Copied a comment (Plane id ${comment_id}) to ${external_id}."
+          done
+
+  finish-resync:
+    # Only when everything was copied: after a failure the label stays, to show
+    # that the resync is still to be done.
+    needs: [apply-plane-state, apply-plane-fields]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.issue_number != '0' &&
+      contains(inputs.previous_values, '"resync"') &&
+      needs.apply-plane-state.result == 'success' && needs.apply-plane-fields.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This job never calls GitHub: it needs no permission of the token.
+    permissions: {}
+    steps:
+      - name: Remove the resync label from the work item
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_REPO: ${{ github.repository }}
+          WORK_ITEM_ID: ${{ inputs.work_item_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
+
+          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          issue_number_pattern='^[1-9][0-9]*$'
+          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
+            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
+            exit 1
+          fi
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          work_item_url="${plane_project_url}/work-items/${WORK_ITEM_ID}/"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+          resync_label="resync"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # A limit so that a wrong "next page" answer cannot use up the quota.
+          max_label_pages=10
+          resync_ids='[]'
+          cursor=""
+          for ((page_number = 1; page_number <= max_label_pages; page_number++)); do
+            query=(--data-urlencode "per_page=100")
+            if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+            page=$(plane --get "${query[@]}" "${plane_project_url}/labels/")
+            resync_ids=$(jq -c --argjson ids "$resync_ids" --arg name "$resync_label" '
+              $ids + [(if type == "array" then . else .results end)[] | select((.name | ascii_downcase) == $name) | .id]' <<<"$page")
+            cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+            if [ -z "$cursor" ]; then break; fi
+          done
+          if [ "$resync_ids" = "[]" ]; then
+            echo "::error::The Plane project has no label named '${resync_label}': it cannot be removed from the work item."
+            exit 1
+          fi
+
+          # Read right before writing: the list of labels is replaced as a whole.
+          work_item=$(plane "$work_item_url")
+          if ! jq -e --arg external_id "$external_id" \
+            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
+            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
+            exit 1
+          fi
+          if ! jq -e '.labels | type == "array"' <<<"$work_item" > /dev/null; then
+            echo "::error::Plane did not return the labels of the work item."
+            exit 1
+          fi
+          current=$(jq -c '[.labels[] | if type == "object" then .id else . end]' <<<"$work_item")
+          wanted=$(jq -c --argjson resync "$resync_ids" 'map(select(. as $id | $resync | index([$id]) == null))' <<<"$current")
+          if [ "$wanted" = "$current" ]; then
+            echo "The work item of ${external_id} no longer has the label '${resync_label}'."
+            exit 0
+          fi
+          plane --request PATCH --data "$(jq -n --argjson labels "$wanted" '{labels: $labels}')" \
+            "$work_item_url" > /dev/null
+          echo "Removed the label '${resync_label}' from the work item of ${external_id}."
 
   apply-plane-work-item:
     # A dispatch with the issue number 0: the issue is not known yet, so it is
@@ -2377,6 +2606,8 @@ jobs:
           done
 
           label_color_pattern='^[0-9a-fA-F]{6}$'
+          # Asks the sync for something: it is not a label of the issue.
+          resync_label="resync"
           for id in $(jq -r --argjson asked "$PREVIOUS_VALUES" '
             ([.labels[] | if type == "object" then .id else . end] - $asked.repository_labels)[]' <<<"$work_item"); do
             label=$(jq -c --arg id "$id" 'map(select(.id == $id)) | .[0] // empty' <<<"$project_labels")
@@ -2385,6 +2616,7 @@ jobs:
               continue
             fi
             name=$(jq -r '.name' <<<"$label")
+            if [ "${name,,}" = "$resync_label" ]; then continue; fi
             # Encoded for a URL path, dots included (see apply-plane-fields).
             label_path="repos/${GH_REPO}/labels/$(jq -rn --arg text "$name" '$text | @uri | gsub("\\."; "%2E")')"
             error_file=$(mktemp)
@@ -2528,8 +2760,7 @@ jobs:
           plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${project_identifier}-$(jq -r '.sequence_id' <<<"$work_item")/"
           new_comment=$(jq -c -L "$RUNNER_TEMP" --argjson members "$members" --arg url "$plane_url" --arg marker "$marker" '
             include "plane";
-            {body: ("**\(comment_author($members))** commented in [Plane](\($url)):\n\n"
-                    + (.comment_html | plane_html_to_markdown($members)) + "\n\n" + $marker)}' <<<"$comment")
+            {body: plane_comment_body($members; $url; $marker)}' <<<"$comment")
 
           if [ -n "$copy" ]; then
             if [ "$(jq -r '.body' <<<"$copy")" = "$(jq -r '.body' <<<"$new_comment")" ]; then
@@ -2559,7 +2790,7 @@ jobs:
   report-failure:
     # A red run of this workflow is easy to miss: nobody is looking at Actions
     # when they open or comment an issue.
-    needs: [create, update-state, update-details, pull-requests, apply-plane-state, apply-plane-fields, apply-plane-work-item]
+    needs: [create, update-state, update-details, pull-requests, apply-plane-state, apply-plane-fields, finish-resync, apply-plane-work-item]
     if: failure()
     runs-on: ubuntu-latest
     timeout-minutes: 5
