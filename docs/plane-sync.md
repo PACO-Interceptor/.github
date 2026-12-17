@@ -447,8 +447,11 @@ settings.
   log of the Worker shows and then enable the webhook again in Plane. Do not
   expect what was moved in the meantime to be sent again: move those work items
   once more, or start their runs by hand (below).
-- **The Worker answers 502**: it could not start the workflow, and its log has
-  GitHub's answer. Usual causes: the App is not installed in that repository
+- **The Worker answers 502**: it could not start the workflow in any of the
+  repositories of the delivery, and its log has GitHub's answer. A comment goes to
+  every repository with a label: if only some of them fail, the Worker answers 202
+  so that Plane does not disable the webhook, Plane does not retry and the failure
+  is only in the log of the Worker. Usual causes: the App is not installed in that repository
   (404: install it); the private key was deleted or revoked (401: generate a new
   one in the App and paste it as `GITHUB_APP_PRIVATE_KEY`); the workflow of the
   repository has no `workflow_dispatch` or is disabled (422 or 403: compare it

@@ -114,19 +114,20 @@ describe("worker", () => {
     assert.equal(githubFetch.mock.callCount(), 6);
   });
 
-  it("tries the other repositories and answers 502 when one workflow cannot be started", async (context) => {
+  it("tries the other repositories and answers 202 when only some workflows cannot be started", async (context) => {
     const githubFetch = fakeGitHub(context, [
       new Response('{"message":"Not Found"}', { status: 404 }),
       Response.json({ id: 99 }),
       Response.json({ token: "installation-token" }, { status: 201 }),
       new Response(null, { status: 204 }),
     ]);
-    context.mock.method(console, "error", () => {});
+    const errorLog = context.mock.method(console, "error", () => {});
 
     const response = await worker.fetch(signedCommentForTwoRepositories(), envWithTwoLabelledRepositories);
 
-    assert.equal(response.status, 502);
+    assert.equal(response.status, 202);
     assert.equal(githubFetch.mock.callCount(), 4);
+    assert.match(String(errorLog.mock.calls[0].arguments.join(" ")), /first.*404.*Not Found/);
   });
 
   it("answers 502 and logs the reason when the workflow cannot be started", async (context) => {
