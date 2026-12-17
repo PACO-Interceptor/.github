@@ -20,14 +20,29 @@ member or collaborator; see the limits below):
    Assignees).
 3. A link to the issue is added to the work item.
 4. The Plane identifier (for example `INTER-41`), with a link, is added at the end
-   of the issue's text. Not as a comment, because GitHub emails every comment.
+   of the issue's text. Not as a comment, because GitHub emails every comment. The
+   same line carries an HTML comment, which GitHub does not show, with the
+   reference of the last synced description (see Title and text). Leave that
+   line at the end of the text.
 
 ### Title and text
 
 Editing the title of an issue updates the name of its work item; editing its
-text updates the description. Only the field that changed on GitHub is written,
-and it overwrites what was typed in that field in Plane: notes that must survive
-go in Plane comments.
+text updates the description. Only the field that changed on GitHub is written.
+The title overwrites the one in Plane. The text is **not** copied, with a warning
+in the log of the run and nothing else, when:
+
+- the description in Plane was edited after the last sync, or
+- the description in Plane has something the copy would delete: an image, a
+  table, a checklist or any other block that is not plain formatted text.
+
+Both are decided with the reference kept in the line with the link to the work
+item: the SHA-256 of the text of the issue and of the description in Plane as
+they were last synced. An issue synced before the reference existed has none:
+its next edit is copied as always and leaves the reference.
+
+In an issue created from Plane, the copied description starts with `Created from
+Plane` instead of the author.
 
 ### Comments
 
@@ -180,20 +195,44 @@ the issue, without a comment on it:
 | A label added | That label is added; if the repository lacks it, it is created with its colour in Plane |
 | A label removed | That label is removed; the ones that are only on GitHub stay |
 
-Nothing else travels from Plane to GitHub: not the text, priority, dates or
-comments, nor renaming or recolouring a label in Plane. Creating a work item in
-Plane does not create an issue.
+#### Creating an issue from Plane
+
+Each repository can have a label in its Plane project that stands for it, listed
+in the variable `REPOSITORY_LABELS` of the Worker. A work item without an issue
+gets one in that repository when **it has exactly one of those labels** and is
+not in Done or Cancelled: on creation, when the label is put on an older work
+item, or when a labelled work item is reopened. With two repository labels
+nothing is created until one is removed. Removing the label afterwards changes
+nothing.
+
+The issue gets the title, the description translated to Markdown, the assignees
+and the other labels of the work item (the repository label is not copied), and
+the line with the link back. The work item gets the link to the issue and its
+`external_id`, so from then on it is synced like any other. In the description:
+
+- Images, tables, checklists and other blocks without an equivalent are replaced
+  by a note such as `*(see Plane: image)*`, and that description is then
+  protected from edits of the issue (see Title and text).
+- A mention of a member becomes a mention on GitHub if the display name is a
+  GitHub login. Any other `@` in the text notifies nobody.
+- Later edits of the description in Plane are not copied to the issue.
+
+This, and everything else that is switched on by `REPOSITORY_LABELS`, stays off
+for a repository that no label stands for. Renaming or recolouring a label in
+Plane is not copied.
 
 How it works:
 
 1. Plane sends a webhook to a Cloudflare Worker ([`plane-webhook/`](../plane-webhook/)).
 2. The Worker checks Plane's signature and ignores everything that is not a
-   change of the state, title, assignees or labels of a synced work item of an
-   enabled repository, and everything written by the account `GitHub Sync`. For
-   the rest, it starts `plane-sync.yml` in the repository of the issue with
-   `workflow_dispatch`, as a GitHub App whose only write permission is Actions.
-   If the title, assignees or labels changed, the input `previous_values` says
-   which of them and which people or labels the work item had before.
+   change of a synced field of a synced work item of an enabled repository, or a
+   work item that asks for an issue, and everything written by the account
+   `GitHub Sync`. For the rest, it starts `plane-sync.yml` in the repository of
+   the issue with `workflow_dispatch`, as a GitHub App whose only write
+   permission is Actions. The input `previous_values` says what changed and which
+   people or labels the work item had before; a work item whose issue is not
+   known yet is sent with the issue number `0`, and `previous_values` says what
+   to do with it.
 3. That run calls the reusable workflow, which checks that the work item belongs
    to that issue, reads what it has **now** in Plane and changes the issue with
    the token of the run: one job closes or reopens it, when the state changed,
@@ -318,6 +357,11 @@ file of a repository or in a message.
    - `REPOS`: a JSON object with the enabled repositories and the id of the Plane
      project of each one, for example
      `{"PACO-Interceptor/some-repository": "<Plane project id>"}`.
+   - `REPOSITORY_LABELS`, optional: a JSON object with the id of the label that
+     stands for each repository in its Plane project, for example
+     `{"<Plane label id>": "PACO-Interceptor/some-repository"}`. Add a repository
+     here only once its caller runs a version of the workflow that knows the
+     issue number `0`.
    - Secret `GITHUB_APP_PRIVATE_KEY`: the whole `.pem` file, as GitHub gave it.
 4. **Webhook.** Plane, workspace settings, Webhooks: create one with the URL of
    the Worker and only work item events. A project filter is optional, because
@@ -335,6 +379,12 @@ log. If the work item was created and a later step failed, the log already says
 which one (`Created INTER-41 (id ...)`): finish it by hand in Plane or delete it.
 Do not re-run the workflow for that issue, because a repeated `external_id` may
 create a duplicate: Plane's behaviour for it is not documented.
+
+When the issue was being created from Plane, the run can be re-run: it looks for
+the issue an earlier run created, among the 100 most recent ones, before creating
+another. If the log says that the work item was linked to another issue while
+the run was working (two repositories claimed it at once), close or delete by
+hand the issue it names as left over.
 
 ## If it stops working
 
@@ -386,8 +436,8 @@ settings.
   (422) and the Worker answers 502, so Plane ends up disabling the webhook, for
   state changes too. Every enabled repository needs the input of the caller in
   [Set up](#set-up-each-repository) before the Worker that sends it is deployed.
-- **The Worker answers 500 to every delivery**: check that its variable `REPOS`
-  is valid JSON (double quotes, no trailing comma). Plane retries these too and
+- **The Worker answers 500 to every delivery**: check that its variables `REPOS`
+  and `REPOSITORY_LABELS` are valid JSON (double quotes, no trailing comma). Plane retries these too and
   ends up disabling the webhook. Fix the variable in Cloudflare, deploy it and
   enable the webhook again in Plane if it was disabled.
 - **The Worker answers 401**: `PLANE_WEBHOOK_SECRET` is not the secret of the
@@ -426,6 +476,12 @@ To check each half on its own:
   labels or fields one more to set them. An edit uses three (project, work item, change) and a comment three or four (project,
   work item, list of comments and, if something changes, the change; one more
   for every further page of 100 comments, up to 10 pages).
+- Creating an issue from a work item uses about ten requests (members to find who
+  asked for it, project, work item twice before creating and once after, states,
+  members again, labels, the change and the links; one more to add the link). A
+  delivery about a labelled work item that already has its issue, or that is in
+  Done, starts a run that uses three or four and creates nothing. An edit of the
+  text of an issue can use one or two more than before, to read the description.
 - A pull request event uses one request to read the project and, for each issue
   it references or has just stopped referencing, up to six (work item, links,
   link change, states, state change, comment); one more to create In Review, and
