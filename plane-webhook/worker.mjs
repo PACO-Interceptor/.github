@@ -48,7 +48,7 @@ async function startIfDescriptionChanged({ repo, issueNumber, workItem }, token)
   const inputs = {
     work_item_id: String(workItem.id),
     issue_number: issueNumber,
-    plane_user_id: String(workItem.updated_by ?? ""),
+    plane_user_id: String(workItem.updated_by_id ?? workItem.updated_by?.id ?? workItem.updated_by ?? ""),
     previous_values: JSON.stringify({ description: true }),
   };
   await startWorkflow(repo, inputs, token, globalFetch);
@@ -74,13 +74,16 @@ async function checkDescriptions(env, nowMs) {
   for (const projectId of projectIds) {
     try {
       const listed = await recentWorkItems(projectId, env.PLANE_API_KEY, globalFetch);
-      workItems.push(...listed.map((workItem) => ({ project: projectId, ...workItem })));
+      console.log(`Plane listed ${listed.length} work items of project ${projectId}`);
+      // The project is the one asked for, whatever shape the list gives it in.
+      workItems.push(...listed.map((workItem) => ({ ...workItem, project: projectId })));
     } catch (error) {
       console.error(`Could not list the work items of project ${projectId}: ${error.message}`);
     }
   }
 
   const candidates = descriptionCandidates(workItems, config, nowMs);
+  console.log(`${candidates.length} work items to check for an edited description`);
   for (const repo of new Set(candidates.map((candidate) => candidate.repo))) {
     let token;
     try {
