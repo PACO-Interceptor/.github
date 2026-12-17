@@ -195,6 +195,7 @@ the issue, without a comment on it:
 | A person assigned or unassigned | That person is assigned or unassigned; whoever is only assigned on GitHub stays. Someone whose display name in Plane is not a GitHub login is skipped, with a warning in the log |
 | A label added | That label is added; if the repository lacks it, it is created with its colour in Plane |
 | A label removed | That label is removed; the ones that are only on GitHub stay |
+| Priority, start date or due date, only in a repository with a label in `REPOSITORY_LABELS` | The issue field `Priority`, `Start date` or `Target date` gets what the work item has now, and is cleared if it is empty (or `None`) in Plane |
 
 #### Creating an issue from Plane
 
@@ -206,9 +207,9 @@ item, or when a labelled work item is reopened. With two repository labels
 nothing is created until one is removed. Removing the label afterwards changes
 nothing.
 
-The issue gets the title, the description translated to Markdown, the assignees
-and the other labels of the work item (the repository label is not copied), and
-the line with the link back. The work item gets the link to the issue and its
+The issue gets the title, the description translated to Markdown, the assignees,
+the priority, the dates and the other labels of the work item (the repository
+label is not copied), and the line with the link back. The work item gets the link to the issue and its
 `external_id`, so from then on it is synced like any other. In the description:
 
 - Images, tables, checklists and other blocks without an equivalent are replaced
@@ -501,6 +502,10 @@ To check each half on its own:
   delivery about a labelled work item that already has its issue, or that is in
   Done, starts a run that uses three or four and creates nothing. An edit of the
   text of an issue can use one or two more than before, to read the description.
+- The workflow has the ids of the organization's issue fields `Priority`, `Start
+  date` and `Target date` written in it (`issue_field_ids`), because the token of
+  a run cannot list them. A field that is deleted and created again has a new id,
+  and the ids have to be changed there.
 - A comment written in Plane starts one run per repository that has a repository
   label (two in a project shared by two repositories). The run of the repository
   of the issue uses about five requests; the other ones use three.
