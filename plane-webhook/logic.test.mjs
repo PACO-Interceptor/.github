@@ -167,13 +167,28 @@ describe("decideDispatch", () => {
     assert.match(decideDispatch(payload, config).ignore, /synced field/);
   });
 
-  it("ignores a synced field written by GitHub Sync", () => {
+  it("ignores a title change written by GitHub Sync", () => {
     const payload = payloadWith({
-      previous_attributes: { label_ids: [] },
+      previous_attributes: { name: "Old title" },
       data: { updated_by_id: "sync-user" },
     });
     assert.match(decideDispatch(payload, config).ignore, /GitHub Sync/);
   });
+
+  // Plane does not update updated_by_id when only the labels or the assignees
+  // change (measured in demo on 2026-12-17), so it can name GitHub Sync while a
+  // person made the change; ignoring it lost the change.
+  for (const [field, previousValuesKey] of [["label_ids", "labels"], ["assignee_ids", "assignees"]]) {
+    it(`does not ignore a change of ${field} whose updated_by_id is GitHub Sync`, () => {
+      const payload = payloadWith({
+        previous_attributes: { [field]: ["old-id"] },
+        data: { updated_by_id: "sync-user" },
+      });
+      const decision = decideDispatch(payload, config);
+      assert.equal(decision.repo, REPO);
+      assert.deepEqual(JSON.parse(decision.inputs.previous_values)[previousValuesKey], ["old-id"]);
+    });
+  }
 
   const ignoredCases = [
     ["another event", { event: "workitem.created" }, /event/],

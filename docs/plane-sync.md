@@ -334,8 +334,9 @@ How it works:
 2. The Worker checks Plane's signature and ignores everything that is not a
    change of a synced field of a synced work item of an enabled repository, or a
    work item that asks for an issue, and everything written by the account
-   `GitHub Sync` (but not the label `resync`: a label change leaves `updated_by_id`
-   as it was, so it may still name `GitHub Sync`). For the rest, it starts `plane-sync.yml` in the repository of
+   `GitHub Sync` (but not a change of labels or assignees, nor the label `resync`: such
+   a change leaves `updated_by_id` as it was, so it may still name `GitHub Sync`;
+   the echo of what the bot wrote changes nothing, because the issue already has it). For the rest, it starts `plane-sync.yml` in the repository of
    the issue with `workflow_dispatch`, as a GitHub App whose only write
    permission is Actions. The input `previous_values` says what changed and which
    people or labels the work item had before; a work item whose issue is not
