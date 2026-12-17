@@ -54,6 +54,83 @@ on:
 permissions:
   issues: write
 
+env:
+  # jq functions shared by several jobs (a job cannot share a script): each job
+  # that needs them writes this to $RUNNER_TEMP/plane.jq and includes it. They
+  # live here and not in a file of this repository because the run happens in
+  # the calling repository and does not know which commit of this one it uses.
+  PLANE_JQ_FUNCTIONS: |
+    # An issue body is some text and, optionally, a footer that belongs to the
+    # sync: after a `---`, the comments the work item had before the issue
+    # existed and the line with the link to the work item. The pattern is
+    # anchored to the end, because people write `---` too.
+    def footer_pattern:
+      "(?:\\A\\s*(?:---\\s*)?|\\s*\\n---\\s*)(?<details><details><summary>Comments in Plane before this issue</summary>[\\s\\S]*</details>\\s*)?(?<line>Plane work item: \\[[^\\n]*)\\s*\\z";
+
+    def split_issue_body:
+      (. // "") as $body
+      | ([$body | match(footer_pattern)] | .[0]) as $found
+      | if $found == null then {text: $body, details: "", line: ""}
+        else {
+          text: $body[0:$found.offset],
+          details: ([$found.captures[] | select(.name == "details") | .string // ""] | .[0] // "" | sub("\\s+\\z"; "")),
+          line: ([$found.captures[] | select(.name == "line") | .string] | .[0] | sub("\\s+\\z"; ""))
+        } end;
+
+    # The form of a text that is hashed, the same everywhere.
+    def normalized_text: (. // "") | gsub("\r\n"; "\n") | sub("\\s+\\z"; "");
+
+    def issue_body_of($text; $details; $line):
+      ($text | sub("\\s+\\z"; "")) as $trimmed
+      | if $trimmed == "" and $details == "" then $line
+        else (if $trimmed == "" then "" else $trimmed + "\n\n" end)
+          + "---\n" + (if $details == "" then "" else $details + "\n\n" end) + $line
+        end;
+
+    # The link to the work item with the reference of the last synced description:
+    # the hashes of the text of the issue and of the description in Plane.
+    def link_line($key; $url; $work_item_id; $github_hash; $plane_hash):
+      "Plane work item: [\($key)](\($url)) <!-- plane-sync work-item=\($work_item_id) github=\($github_hash) plane=\($plane_hash) -->";
+
+    # From a link line, the hash of the Plane description last synced, or "".
+    def referenced_plane_hash:
+      [match("<!-- plane-sync work-item=[^ ]+ github=[0-9a-f]+ plane=([0-9a-f]+) -->").captures[0].string]
+      | .[0] // "";
+
+    def html_tokens:
+      [(. // "") | scan("<!--[\\s\\S]*?-->|</?[A-Za-z](?:[^<>\"']|\"[^\"]*\"|'[^']*')*>|[^<]+|<")];
+
+    # Of one token: its tag name in lower case, or null if it is text.
+    def tag_name:
+      if test("\\A</?[A-Za-z][\\s\\S]*>\\z")
+      then capture("\\A</?(?<name>[A-Za-z][A-Za-z0-9-]*)").name | ascii_downcase
+      else null end;
+
+    def is_closing_tag: startswith("</");
+
+    def attribute($name):
+      [match("\\s" + $name + "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')").captures[] | .string | select(. != null)]
+      | .[0] // null;
+
+    def translatable_tags:
+      ["p", "br", "strong", "b", "em", "i", "u", "s", "del", "code", "pre", "a", "ul", "ol", "li",
+       "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr", "span", "div"];
+
+    # Of one token: the name of what Markdown cannot show, or null.
+    def untranslatable_part:
+      tag_name as $name
+      | if $name == null or is_closing_tag then null
+        elif $name == "img" or $name == "image-component" then "image"
+        elif $name == "table" then "table"
+        elif $name == "input" or ((attribute("data-type") // "") | test("\\Atask(List|Item)\\z")) then "checklist"
+        elif $name == "mention-component" then
+          (if (attribute("entity_name") // "user_mention") == "user_mention" then null else "mention" end)
+        elif any(translatable_tags[]; . == $name) then null
+        else $name end;
+
+    def untranslatable_parts:
+      [html_tokens[] | untranslatable_part | select(. != null)] | unique;
+
 jobs:
   create:
     # Only newly opened issues (any other event would create duplicates). In a
@@ -242,9 +319,19 @@ jobs:
           # In the body and not in a comment: GitHub emails every comment, and
           # editing the body emails nobody. The body is read again so that an
           # edit made while this run was working is kept.
-          body_with_link=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" | jq -c --arg link "Plane work item: [${plane_key}](${plane_url})" '
-            {body: (((.body // "") | sub("\\s+$"; "")) as $text
-              | if $text == "" then $link else $text + "\n\n---\n" + $link end)}')
+          printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
+          # Plane may rewrite the HTML it is given: what it stored is what a later
+          # run compares with.
+          if ! jq -e 'has("description_html")' <<<"$work_item" > /dev/null; then
+            work_item=$(plane "${plane_project_url}/work-items/${work_item_id}/")
+          fi
+          github_hash=$(jq -jn -L "$RUNNER_TEMP" --arg text "$ISSUE_BODY" 'include "plane"; $text | normalized_text' | sha256sum | cut -d ' ' -f 1)
+          plane_hash=$(jq -j '.description_html // ""' <<<"$work_item" | sha256sum | cut -d ' ' -f 1)
+          body_with_link=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" | jq -c -L "$RUNNER_TEMP" \
+            --arg key "$plane_key" --arg url "$plane_url" --arg work_item_id "$work_item_id" \
+            --arg github_hash "$github_hash" --arg plane_hash "$plane_hash" '
+            include "plane";
+            {body: issue_body_of(.body // ""; ""; link_line($key; $url; $work_item_id; $github_hash; $plane_hash))}')
           gh api --method PATCH "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --input - <<<"$body_with_link" > /dev/null
 
           # Labels go last: a problem with one of them turns the run red but the
@@ -450,8 +537,9 @@ jobs:
       group: plane-item-${{ github.repository }}-${{ github.event.issue.number }}
       cancel-in-progress: false
       queue: max
+    # Write, because a copied description leaves its reference in the footer of the issue.
     permissions:
-      issues: read
+      issues: write
     steps:
       - name: Copy the change of the issue to the Plane work item
         env:
@@ -509,7 +597,7 @@ jobs:
             rm -f "$body_file"
           }
 
-          plane "${plane_project_url}/" > /dev/null
+          project_identifier=$(plane "${plane_project_url}/" | jq -r '.identifier // empty')
 
           found=$(ALLOW_NOT_FOUND=1 plane --get \
             --data-urlencode "external_id=${external_id}" \
@@ -684,18 +772,78 @@ jobs:
           # Only the field edited on GitHub is written, with what the issue has
           # now. The description has the same layout as in the creation job.
           if [ "$ACTION" = "edited" ]; then
+            printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
             issue=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}")
-            payload=$(jq -c \
-              --arg title_changed "$TITLE_CHANGED" --arg body_changed "$BODY_CHANGED" \
-              --arg external_id "$external_id" \
-              '(if $title_changed == "true" then {name: .title[0:255]} else {} end)
-               + (if $body_changed == "true" then {description_html: ("<p>Opened by <b>" + (.user.login | @html) + "</b> in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ((.body // "") | sub("(^|\\s*---\\s*)Plane work item: \\[[^\\n]*\\s*$"; "") | sub("\n+$"; "") | @html) + "</pre>")} else {} end)' <<<"$issue")
+            work_item_url="${plane_project_url}/work-items/${work_item_id}/"
+            sha256_of_description() {
+              jq -j '.description_html // ""' <<<"$1" | sha256sum | cut -d ' ' -f 1
+            }
+
+            payload='{}'
+            if [ "$TITLE_CHANGED" = "true" ]; then
+              payload=$(jq -c '{name: .title[0:255]}' <<<"$issue")
+            fi
+
+            copies_description=false
+            if [ "$BODY_CHANGED" = "true" ]; then
+              if ! jq -e 'has("description_html")' <<<"$work_item" > /dev/null; then
+                work_item=$(plane "$work_item_url")
+              fi
+              issue_parts=$(jq -c -L "$RUNNER_TEMP" 'include "plane"; .body | split_issue_body' <<<"$issue")
+              # The names are tag names typed by nobody, but they come from Plane.
+              lost_parts=$(jq -r -L "$RUNNER_TEMP" 'include "plane"; .description_html | untranslatable_parts | join(", ")' <<<"$work_item" | sed 's/::/: :/g')
+              last_synced_hash=$(jq -r -L "$RUNNER_TEMP" 'include "plane"; .line | referenced_plane_hash' <<<"$issue_parts")
+              # Without a reference (issues synced before it existed) the text is
+              # copied as always, and that copy leaves the reference.
+              if [ -n "$lost_parts" ]; then
+                echo "::warning::The description of the work item of ${external_id} has parts that a copy of the text would delete (${lost_parts}): the text is not copied to Plane."
+              elif [ -n "$last_synced_hash" ] && [ "$last_synced_hash" != "$(sha256_of_description "$work_item")" ]; then
+                echo "::warning::The description of the work item of ${external_id} was edited in Plane after the last sync: the text is not copied to Plane."
+              else
+                copies_description=true
+                # An issue created from Plane was opened by the token of a run.
+                description=$(jq -r --arg external_id "$external_id" --argjson parts "$issue_parts" '
+                  (if .user.login == "github-actions[bot]" then "<p>Created from Plane"
+                   else "<p>Opened by <b>" + (.user.login | @html) + "</b>" end)
+                  + " in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>"
+                  + ($parts.text | sub("\n+$"; "") | @html) + "</pre>"' <<<"$issue")
+                payload=$(jq -c --arg description "$description" '. + {description_html: $description}' <<<"$payload")
+              fi
+            fi
+
             if [ "$payload" = "{}" ]; then
-              echo "Neither the title nor the text of ${external_id} changed."
+              echo "Neither the title nor the text of ${external_id} is copied."
               exit 0
             fi
-            plane --request PATCH --data "$payload" "${plane_project_url}/work-items/${work_item_id}/" > /dev/null
+            saved=$(plane --request PATCH --data "$payload" "$work_item_url")
             echo "Updated $(jq -r 'keys | join(" and ")' <<<"$payload") of ${external_id} in Plane."
+            if [ "$copies_description" != "true" ]; then exit 0; fi
+
+            if ! jq -e 'has("description_html")' <<<"$saved" > /dev/null; then
+              saved=$(plane "$work_item_url")
+            fi
+            github_hash=$(jq -j -L "$RUNNER_TEMP" 'include "plane"; .text | normalized_text' <<<"$issue_parts" | sha256sum | cut -d ' ' -f 1)
+            plane_hash=$(sha256_of_description "$saved")
+            plane_key="${project_identifier}-$(jq -r '.sequence_id' <<<"$work_item")"
+            plane_url="https://app.plane.so/${PLANE_WORKSPACE_SLUG}/browse/${plane_key}/"
+
+            # Read again, so that only the footer is rewritten and an edit made
+            # meanwhile is kept. The reference is written even then: it says what
+            # was copied, and without it the run of that edit would take this
+            # copy for an edit made in Plane.
+            body_with_reference=$(gh api "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" | jq -c -L "$RUNNER_TEMP" \
+              --arg key "$plane_key" --arg url "$plane_url" --arg work_item_id "$work_item_id" \
+              --arg github_hash "$github_hash" --arg plane_hash "$plane_hash" '
+              include "plane";
+              (.body | split_issue_body) as $parts
+              | if $parts.line == "" and (.body // "" | test("Plane work item: \\[")) then empty
+                else {body: issue_body_of($parts.text; $parts.details; link_line($key; $url; $work_item_id; $github_hash; $plane_hash))}
+                end')
+            if [ -z "$body_with_reference" ]; then
+              echo "::warning::The link to the work item is not at the end of the text of ${external_id}: the reference of this copy is not stored."
+              exit 0
+            fi
+            gh api --method PATCH "repos/${GH_REPO}/issues/${ISSUE_NUMBER}" --input - <<<"$body_with_reference" > /dev/null
             exit 0
           fi
 
