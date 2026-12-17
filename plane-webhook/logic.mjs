@@ -211,8 +211,8 @@ function addsResyncLabel(payload, config) {
 
 /**
  * Decides whether a delivery that put a resync label on a work item asks to copy
- * the whole work item to its issue. Returns `{repo, inputs}`, `{ignore: reason}`,
- * or null when it is not a resync and the delivery is decided as any other.
+ * the whole work item to its issue. Returns `{repo, inputs}`, or null when it is
+ * not a resync and the delivery is decided as any other.
  */
 function decideResync(payload, config) {
   if (!addsResyncLabel(payload, config)) return null;
@@ -222,9 +222,9 @@ function decideResync(payload, config) {
   if (!match) return null;
   const [, repo, , issueNumber] = match;
   if (!Object.hasOwn(config.repos, repo) || config.repos[repo] !== workItem.project_id) return null;
-  if (workItem.updated_by_id === config.githubSyncUserId) {
-    return { ignore: "the change was written by GitHub Sync" };
-  }
+  // No GitHub Sync filter here: Plane does not update updated_by_id when only the
+  // labels change, so it still names whoever wrote the work item last, often
+  // GitHub Sync. There is no loop: the workflow never puts this label in Plane.
   // With empty previous lists the workflow adds everything the work item has and
   // removes nothing, so what is only on GitHub stays.
   const previousValues = {

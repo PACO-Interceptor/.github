@@ -457,9 +457,11 @@ describe("decideDispatch with a resync label", () => {
     assert.deepEqual(JSON.parse(inputs.previous_values), { labels: [RESYNC_LABEL] });
   });
 
-  it("ignores the label when GitHub Sync put it", () => {
+  it("resyncs even when updated_by_id is GitHub Sync, because a label change does not update it", () => {
     const payload = labelledWith({ data: { updated_by_id: "sync-user" } });
-    assert.match(decideDispatch(payload, config).ignore, /GitHub Sync/);
+    const { repo, inputs } = decideDispatch(payload, config);
+    assert.equal(repo, REPO);
+    assert.equal(JSON.parse(inputs.previous_values).resync, true);
   });
 
   it("decides as before without resync labels in the configuration", () => {
