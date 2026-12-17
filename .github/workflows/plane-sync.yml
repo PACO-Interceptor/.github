@@ -2237,100 +2237,6 @@ jobs:
             echo "Copied a comment (Plane id ${comment_id}) to ${external_id}."
           done
 
-  finish-resync:
-    # Only when everything was copied: after a failure the label stays, to show
-    # that the resync is still to be done.
-    needs: [apply-plane-state, apply-plane-fields]
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.issue_number != '0' &&
-      contains(inputs.previous_values, '"resync"') &&
-      needs.apply-plane-state.result == 'success' && needs.apply-plane-fields.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    # This job never calls GitHub: it needs no permission of the token.
-    permissions: {}
-    steps:
-      - name: Remove the resync label from the work item
-        env:
-          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
-          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
-          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
-          GH_REPO: ${{ github.repository }}
-          WORK_ITEM_ID: ${{ inputs.work_item_id }}
-          ISSUE_NUMBER: ${{ inputs.issue_number }}
-        run: |
-          set -euo pipefail
-          # A failure inside a function called in $(...) must stop the script.
-          shopt -s inherit_errexit
-
-          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-          issue_number_pattern='^[1-9][0-9]*$'
-          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
-            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
-            exit 1
-          fi
-
-          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
-          work_item_url="${plane_project_url}/work-items/${WORK_ITEM_ID}/"
-          external_id="${GH_REPO}#${ISSUE_NUMBER}"
-          resync_label="resync"
-
-          # Same function as in the first job (a job cannot share a script).
-          plane() {
-            local body_file http_status
-            body_file=$(mktemp)
-            http_status=$(curl --silent --show-error --max-time 30 \
-              --output "$body_file" --write-out '%{http_code}' \
-              --header "X-API-Key: ${PLANE_API_KEY}" \
-              --header "Content-Type: application/json" "$@") || http_status=000
-            if [ "${http_status:0:1}" != "2" ]; then
-              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
-              rm -f "$body_file"
-              return 1
-            fi
-            cat "$body_file"
-            rm -f "$body_file"
-          }
-
-          # A limit so that a wrong "next page" answer cannot use up the quota.
-          max_label_pages=10
-          resync_ids='[]'
-          cursor=""
-          for ((page_number = 1; page_number <= max_label_pages; page_number++)); do
-            query=(--data-urlencode "per_page=100")
-            if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
-            page=$(plane --get "${query[@]}" "${plane_project_url}/labels/")
-            resync_ids=$(jq -c --argjson ids "$resync_ids" --arg name "$resync_label" '
-              $ids + [(if type == "array" then . else .results end)[] | select((.name | ascii_downcase) == $name) | .id]' <<<"$page")
-            cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
-            if [ -z "$cursor" ]; then break; fi
-          done
-          if [ "$resync_ids" = "[]" ]; then
-            echo "::error::The Plane project has no label named '${resync_label}': it cannot be removed from the work item."
-            exit 1
-          fi
-
-          # Read right before writing: the list of labels is replaced as a whole.
-          work_item=$(plane "$work_item_url")
-          if ! jq -e --arg external_id "$external_id" \
-            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
-            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
-            exit 1
-          fi
-          if ! jq -e '.labels | type == "array"' <<<"$work_item" > /dev/null; then
-            echo "::error::Plane did not return the labels of the work item."
-            exit 1
-          fi
-          current=$(jq -c '[.labels[] | if type == "object" then .id else . end]' <<<"$work_item")
-          wanted=$(jq -c --argjson resync "$resync_ids" 'map(select(. as $id | $resync | index([$id]) == null))' <<<"$current")
-          if [ "$wanted" = "$current" ]; then
-            echo "The work item of ${external_id} no longer has the label '${resync_label}'."
-            exit 0
-          fi
-          plane --request PATCH --data "$(jq -n --argjson labels "$wanted" '{labels: $labels}')" \
-            "$work_item_url" > /dev/null
-          echo "Removed the label '${resync_label}' from the work item of ${external_id}."
-
   apply-plane-work-item:
     # A dispatch with the issue number 0: the issue is not known yet, so it is
     # found or created from the work item. What is asked for is in
@@ -2786,6 +2692,100 @@ jobs:
           fi
           gh api --method POST "${issue_path}/comments" --input - <<<"$new_comment" > /dev/null
           echo "Copied the comment to ${external_id}."
+
+  finish-resync:
+    # Only when everything was copied: after a failure the label stays, to show
+    # that the resync is still to be done.
+    needs: [apply-plane-state, apply-plane-fields]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.issue_number != '0' &&
+      contains(inputs.previous_values, '"resync"') &&
+      needs.apply-plane-state.result == 'success' && needs.apply-plane-fields.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This job never calls GitHub: it needs no permission of the token.
+    permissions: {}
+    steps:
+      - name: Remove the resync label from the work item
+        env:
+          PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
+          PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
+          PLANE_PROJECT_ID: ${{ vars.PLANE_PROJECT_ID }}
+          GH_REPO: ${{ github.repository }}
+          WORK_ITEM_ID: ${{ inputs.work_item_id }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          # A failure inside a function called in $(...) must stop the script.
+          shopt -s inherit_errexit
+
+          uuid_pattern='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          issue_number_pattern='^[1-9][0-9]*$'
+          if ! [[ "$WORK_ITEM_ID" =~ $uuid_pattern && "$ISSUE_NUMBER" =~ $issue_number_pattern ]]; then
+            echo "::error::work_item_id must be the id of a work item and issue_number the number of an issue."
+            exit 1
+          fi
+
+          plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
+          work_item_url="${plane_project_url}/work-items/${WORK_ITEM_ID}/"
+          external_id="${GH_REPO}#${ISSUE_NUMBER}"
+          resync_label="resync"
+
+          # Same function as in the first job (a job cannot share a script).
+          plane() {
+            local body_file http_status
+            body_file=$(mktemp)
+            http_status=$(curl --silent --show-error --max-time 30 \
+              --output "$body_file" --write-out '%{http_code}' \
+              --header "X-API-Key: ${PLANE_API_KEY}" \
+              --header "Content-Type: application/json" "$@") || http_status=000
+            if [ "${http_status:0:1}" != "2" ]; then
+              echo "::error::Plane answered HTTP ${http_status}: $(head -c 500 "$body_file" | sed 's/::/: :/g')" >&2
+              rm -f "$body_file"
+              return 1
+            fi
+            cat "$body_file"
+            rm -f "$body_file"
+          }
+
+          # A limit so that a wrong "next page" answer cannot use up the quota.
+          max_label_pages=10
+          resync_ids='[]'
+          cursor=""
+          for ((page_number = 1; page_number <= max_label_pages; page_number++)); do
+            query=(--data-urlencode "per_page=100")
+            if [ -n "$cursor" ]; then query+=(--data-urlencode "cursor=${cursor}"); fi
+            page=$(plane --get "${query[@]}" "${plane_project_url}/labels/")
+            resync_ids=$(jq -c --argjson ids "$resync_ids" --arg name "$resync_label" '
+              $ids + [(if type == "array" then . else .results end)[] | select((.name | ascii_downcase) == $name) | .id]' <<<"$page")
+            cursor=$(jq -r 'if type == "object" and .next_page_results then .next_cursor else empty end' <<<"$page")
+            if [ -z "$cursor" ]; then break; fi
+          done
+          if [ "$resync_ids" = "[]" ]; then
+            echo "::error::The Plane project has no label named '${resync_label}': it cannot be removed from the work item."
+            exit 1
+          fi
+
+          # Read right before writing: the list of labels is replaced as a whole.
+          work_item=$(plane "$work_item_url")
+          if ! jq -e --arg external_id "$external_id" \
+            '.external_source == "github" and .external_id == $external_id' <<<"$work_item" > /dev/null; then
+            echo "::error::Work item ${WORK_ITEM_ID} is not the one of ${external_id}: nothing is changed."
+            exit 1
+          fi
+          if ! jq -e '.labels | type == "array"' <<<"$work_item" > /dev/null; then
+            echo "::error::Plane did not return the labels of the work item."
+            exit 1
+          fi
+          current=$(jq -c '[.labels[] | if type == "object" then .id else . end]' <<<"$work_item")
+          wanted=$(jq -c --argjson resync "$resync_ids" 'map(select(. as $id | $resync | index([$id]) == null))' <<<"$current")
+          if [ "$wanted" = "$current" ]; then
+            echo "The work item of ${external_id} no longer has the label '${resync_label}'."
+            exit 0
+          fi
+          plane --request PATCH --data "$(jq -n --argjson labels "$wanted" '{labels: $labels}')" \
+            "$work_item_url" > /dev/null
+          echo "Removed the label '${resync_label}' from the work item of ${external_id}."
 
   report-failure:
     # A red run of this workflow is easy to miss: nobody is looking at Actions
