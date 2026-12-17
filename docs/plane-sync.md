@@ -384,8 +384,10 @@ file of a repository or in a message.
 4. **Webhook.** Plane, workspace settings, Webhooks: create one with the URL of
    the Worker and only work item events and work item comment events (the second
    ones are only needed for the comments written in Plane). A project filter is
-   optional, because
-   the Worker already filters with `REPOS`. Plane shows its secret
+   optional for work item events, because the Worker already filters with `REPOS`.
+   With comment events, limit it to the synced projects: a comment delivery does
+   not name its project, so a comment in any other project would start runs and
+   use up the quota of the API key. Plane shows its secret
    (`plane_wh_...`) when the webhook is created: paste it in the Worker as the
    secret `PLANE_WEBHOOK_SECRET`.
 
@@ -496,15 +498,17 @@ To check each half on its own:
   labels or fields one more to set them. An edit uses three (project, work item, change) and a comment three or four (project,
   work item, list of comments and, if something changes, the change; one more
   for every further page of 100 comments, up to 10 pages).
-- Creating an issue from a work item uses about ten requests (members to find who
-  asked for it, project, work item twice before creating and once after, states,
-  members again, labels, the change and the links; one more to add the link). A
+- Creating an issue from a work item uses about twelve requests (members to find
+  who asked for it, project, work item twice before creating and once after,
+  states, members again, labels, comments, the change, the links and adding the
+  link; one more for every further page of 100 labels or comments). A
   delivery about a labelled work item that already has its issue, or that is in
   Done, starts a run that uses three or four and creates nothing. An edit of the
   text of an issue can use one or two more than before, to read the description.
 - The workflow has the ids of the organization's issue fields `Priority`, `Start
-  date` and `Target date` written in it (`issue_field_ids`), because the token of
-  a run cannot list them. A field that is deleted and created again has a new id,
+  date` and `Target date` written in it (`issue_field_ids`), because listing them
+  through the REST API needs an organization permission, which a workflow cannot
+  grant to its token. A field that is deleted and created again has a new id,
   and the ids have to be changed there.
 - A comment written in Plane starts one run per repository that has a repository
   label (two in a project shared by two repositories). The run of the repository

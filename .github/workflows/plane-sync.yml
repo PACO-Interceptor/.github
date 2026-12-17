@@ -253,7 +253,8 @@ env:
 
     # Ids of the organization's issue fields `Priority`, `Start date` and `Target
     # date`, by the name Plane gives them. They are written here because listing
-    # them needs an organization permission, which the token of a run cannot have.
+    # them through the REST API needs an organization permission, which a
+    # workflow cannot grant to its token.
     def issue_field_ids: {priority: 48175544, start_date: 48175545, target_date: 48175546};
     def priority_options: {urgent: "Urgent", high: "High", medium: "Medium", low: "Low"};
 
