@@ -52,7 +52,8 @@ it on GitHub does the same in Plane. In Plane its author is the owner of the API
 key. Every comment written from a person's account is copied, whatever tool
 wrote it; comments of bot accounts are not, nor are pull request comments,
 comments that existed before this, or (in a public repository) those of people
-outside the team. Comments written in Plane are left alone.
+outside the team. For comments written in Plane, see
+[Comments written in Plane](#comments-written-in-plane).
 
 ### Labels
 
@@ -221,6 +222,22 @@ This, and everything else that is switched on by `REPOSITORY_LABELS`, stays off
 for a repository that no label stands for. Renaming or recolouring a label in
 Plane is not copied.
 
+#### Comments written in Plane
+
+A comment written in a work item that has its issue is posted on the issue by
+`github-actions[bot]`, starting with the name of who wrote it, with the same
+translation and the same rule for mentions as the description. Editing or
+deleting it in Plane edits or deletes the copy. Comments written by `GitHub Sync`
+(which include the copies of GitHub comments) are not sent.
+
+The comments a work item had before its issue was created are not posted one by
+one: they go in a collapsed section at the end of the issue's text, and later
+edits or deletions of those are not copied.
+
+Plane's webhook does not say which issue a comment belongs to, so the Worker
+starts a run in every repository that has a repository label, and the runs of
+the repositories that do not have the issue end without doing anything.
+
 How it works:
 
 1. Plane sends a webhook to a Cloudflare Worker ([`plane-webhook/`](../plane-webhook/)).
@@ -364,7 +381,9 @@ file of a repository or in a message.
      issue number `0`.
    - Secret `GITHUB_APP_PRIVATE_KEY`: the whole `.pem` file, as GitHub gave it.
 4. **Webhook.** Plane, workspace settings, Webhooks: create one with the URL of
-   the Worker and only work item events. A project filter is optional, because
+   the Worker and only work item events and work item comment events (the second
+   ones are only needed for the comments written in Plane). A project filter is
+   optional, because
    the Worker already filters with `REPOS`. Plane shows its secret
    (`plane_wh_...`) when the webhook is created: paste it in the Worker as the
    secret `PLANE_WEBHOOK_SECRET`.
@@ -482,6 +501,9 @@ To check each half on its own:
   delivery about a labelled work item that already has its issue, or that is in
   Done, starts a run that uses three or four and creates nothing. An edit of the
   text of an issue can use one or two more than before, to read the description.
+- A comment written in Plane starts one run per repository that has a repository
+  label (two in a project shared by two repositories). The run of the repository
+  of the issue uses about five requests; the other ones use three.
 - A pull request event uses one request to read the project and, for each issue
   it references or has just stopped referencing, up to six (work item, links,
   link change, states, state change, comment); one more to create In Review, and
