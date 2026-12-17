@@ -7,6 +7,50 @@ issues, by a reusable workflow that calls
 Plane's REST API. It costs a few seconds of Actions time per event and needs no
 machine to be switched on.
 
+## Day to day: what to expect
+
+This is the short version for people who use the sync. The rest of the document
+is for whoever maintains it.
+
+**GitHub to Plane.** Open an issue and its work item appears in Plane, with the
+title, text, assignees, labels, priority, dates and comments. The line at the end
+of the issue text with the Plane identifier (for example `INTER-41`) is the link
+between the two: leave it there. Closing, reopening or assigning the issue moves
+the work item, and a pull request that references the issue moves it to In
+Progress and In Review. Every pull request must reference an issue (`Closes #n`
+or `Refs #n`).
+
+**Plane to GitHub.** Most changes made in Plane reach the issue within seconds:
+state (Done closes the issue as completed, Cancelled as not planned, any other
+state keeps it open), title, assignees, labels, priority, dates and comments.
+Two things take longer or work differently:
+
+- **Description.** Plane does not tell us when a description is edited, so the
+  Worker looks every five minutes: expect the issue to change within about ten
+  minutes. If the issue text was also edited on GitHub since the last sync, or the
+  description has an image, a table or a checklist, it is not copied and the
+  issue keeps its text.
+- **New work item in Plane.** Put on it **exactly one** label with the name of a
+  repository (`ws_interceptor` or `drone-detector`) and its issue is created in
+  that repository, with the description, assignees, priority, dates and the other
+  labels. With two repository labels nothing is created until you remove one.
+  Removing the label afterwards changes nothing.
+
+**When something is out of step: `resync`.** Put the label `resync` on the work
+item (it must already have its issue). The bot copies the whole work item to the
+issue again, title, state, assignees, labels, priority, dates, the comments the
+issue does not have and the description, and then removes the label. In a
+resync Plane wins: the issue text is replaced even if it was edited on GitHub,
+and a work item with an empty description empties the issue text (the old text
+stays in the edit history). Assignees and labels that exist only on GitHub are
+kept. If the label is still there after a few minutes, the run failed: see
+[If a step fails](#if-a-step-fails).
+
+**Good to know.** The label `resync` is never copied to GitHub. An `@` typed in a
+description in Plane may notify that person on GitHub. Images, tables and
+checklists are not copied in either direction. Issues with the label
+`plane-sync-failure` are not synced.
+
 ## What it does
 
 When an issue is opened (in a public repository, only by an owner, organization
@@ -593,8 +637,9 @@ To check each half on its own:
   last updated first. Whether Plane honours that order was not verified: if it
   does not, everything works while the project has fewer than 100 work items, and
   beyond that some edits are not noticed. It also relies on that list including
-  `description_html`, which was not verified either: without it the Worker logs a
-  warning and copies nothing. At most 15 work items are checked per run, because
+  `description_html`, which was checked on 2026-12-17 (an edit made in Plane
+  reached its issue three minutes later); without it the Worker would log a
+  warning and copy nothing. At most 15 work items are checked per run, because
   the free plan of Cloudflare allows 50 subrequests.
 - A description edited in Plane whose copy is refused (the text was edited on
   GitHub too, or it has an image) still differs from the reference, so it starts
