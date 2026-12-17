@@ -206,6 +206,148 @@ describe("decideDispatch", () => {
   });
 });
 
+// These filters are what keeps a work item from getting an issue twice or in the
+// wrong repository.
+describe("decideDispatch with repository labels", () => {
+  const DEMO_REPO = "PACO-Interceptor/demo";
+  const OTHER_REPO = "PACO-Interceptor/other";
+  const PROJECT_ID = "project-1";
+  const OTHER_PROJECT_ID = "project-2";
+  const DEMO_LABEL = "00000000-0000-4000-8000-0000000000d1";
+  const SECOND_LABEL = "00000000-0000-4000-8000-0000000000d2";
+  const PLAIN_LABEL = "00000000-0000-4000-8000-0000000000d3";
+  const config = {
+    repos: { [DEMO_REPO]: PROJECT_ID, [OTHER_REPO]: PROJECT_ID },
+    githubSyncUserId: "sync-user",
+    repositoryLabels: { [DEMO_LABEL]: DEMO_REPO },
+  };
+  const configWithTwoLabels = {
+    ...config,
+    repositoryLabels: { [DEMO_LABEL]: DEMO_REPO, [SECOND_LABEL]: "PACO-Interceptor/not-in-repos" },
+  };
+
+  function unsynced({ data = {}, ...topLevel } = {}) {
+    return {
+      event: "workitem.created",
+      ...topLevel,
+      data: {
+        id: "work-item-1",
+        project_id: PROJECT_ID,
+        external_source: null,
+        external_id: null,
+        labels: [DEMO_LABEL, PLAIN_LABEL],
+        created_by_id: "a-person",
+        updated_by_id: null,
+        ...data,
+      },
+    };
+  }
+
+  function updated(previousAttributes, data = {}) {
+    return unsynced({
+      event: "workitem.updated",
+      previous_attributes: previousAttributes,
+      data: { updated_by_id: "a-person", ...data },
+    });
+  }
+
+  function assertCreates(payload, usedConfig = config) {
+    const { repo, inputs } = decideDispatch(payload, usedConfig);
+    assert.equal(repo, DEMO_REPO);
+    const { previous_values: previousValues, ...otherInputs } = inputs;
+    assert.deepEqual(otherInputs, {
+      work_item_id: "work-item-1",
+      issue_number: "0",
+      plane_user_id: "a-person",
+    });
+    assert.deepEqual(JSON.parse(previousValues), {
+      create_issue: DEMO_LABEL,
+      repository_labels: Object.keys(usedConfig.repositoryLabels),
+    });
+  }
+
+  it("creates the issue of a new work item with the label of a repository", () => {
+    assertCreates(unsynced());
+  });
+
+  it("creates the issue of an old work item when the label is put on it", () => {
+    assertCreates(updated({ label_ids: [] }));
+  });
+
+  it("creates the issue of a work item without one when it is reopened", () => {
+    assertCreates(updated({ state_id: "done" }));
+  });
+
+  it("reads the labels when they come as objects", () => {
+    assertCreates(unsynced({ data: { labels: [{ id: DEMO_LABEL }] } }));
+  });
+
+  it("reads the labels when they come as label_ids", () => {
+    assertCreates(unsynced({ data: { labels: undefined, label_ids: [DEMO_LABEL] } }));
+  });
+
+  const ignoredCases = [
+    ["two repository labels", unsynced({ data: { labels: [DEMO_LABEL, SECOND_LABEL] } }), configWithTwoLabels, /exactly one/],
+    ["no repository label", unsynced({ data: { labels: [PLAIN_LABEL] } }), config, /exactly one/],
+    ["no labels at all", unsynced({ data: { labels: undefined } }), config, /exactly one/],
+    ["an external_id of the old integration", unsynced({ data: { external_id: "123456" } }), config, /event|not synced/],
+    ["an external_source that is set", unsynced({ data: { external_source: "jira" } }), config, /event|not synced/],
+    ["a work item created by GitHub Sync", unsynced({ data: { created_by_id: "sync-user" } }), config, /GitHub Sync/],
+    ["a label put by GitHub Sync", updated({ label_ids: [] }, { updated_by_id: "sync-user" }), config, /GitHub Sync/],
+    ["a repository that is not in REPOS", unsynced(), { ...config, repos: { [OTHER_REPO]: PROJECT_ID } }, /not enabled/],
+    ["a work item of another project", unsynced({ data: { project_id: OTHER_PROJECT_ID } }), config, /project/],
+    ["an update of neither the labels nor the state", updated({ name: "old title" }), config, /neither/],
+    ["an update without previous_attributes", updated(undefined), config, /neither/],
+  ];
+  for (const [name, payload, usedConfig, reason] of ignoredCases) {
+    it(`does not create an issue for ${name}`, () => {
+      const decision = decideDispatch(payload, usedConfig);
+      assert.deepEqual(Object.keys(decision), ["ignore"]);
+      assert.match(decision.ignore, reason);
+    });
+  }
+
+  function syncedWith(repo, previousAttributes) {
+    return updated(previousAttributes, { external_source: "github", external_id: `${repo}#7` });
+  }
+
+  it("says which labels are repository labels when the labels of a synced work item change", () => {
+    const { inputs } = decideDispatch(syncedWith(DEMO_REPO, { label_ids: [] }), config);
+    assert.equal(inputs.issue_number, "7");
+    assert.deepEqual(JSON.parse(inputs.previous_values), {
+      labels: [],
+      repository_labels: [DEMO_LABEL],
+    });
+  });
+
+  it("leaves out of repository_labels the labels of repositories of another project", () => {
+    const usedConfig = {
+      ...config,
+      repos: { ...config.repos, "PACO-Interceptor/elsewhere": OTHER_PROJECT_ID },
+      repositoryLabels: { [DEMO_LABEL]: DEMO_REPO, [SECOND_LABEL]: "PACO-Interceptor/elsewhere" },
+    };
+    const { inputs } = decideDispatch(syncedWith(DEMO_REPO, { label_ids: [] }), usedConfig);
+    assert.deepEqual(JSON.parse(inputs.previous_values).repository_labels, [DEMO_LABEL]);
+  });
+
+  // The switch: a repository that is not in the variable gets what it got before.
+  const unchangedCases = [
+    ["a state change", { state_id: "old-state" }],
+    ["a label change", { label_ids: [PLAIN_LABEL] }],
+  ];
+  for (const [name, previousAttributes] of unchangedCases) {
+    it(`sends exactly the same inputs as without the variable for ${name} of another repository`, () => {
+      const payload = syncedWith(OTHER_REPO, previousAttributes);
+      const { repositoryLabels, ...configWithoutVariable } = config;
+      assert.deepEqual(
+        decideDispatch(payload, config),
+        decideDispatch(payload, configWithoutVariable),
+      );
+      assert.doesNotMatch(JSON.stringify(decideDispatch(payload, config)), /repository_labels/);
+    });
+  }
+});
+
 function decodeBase64UrlJson(segment) {
   return JSON.parse(Buffer.from(segment, "base64url").toString());
 }

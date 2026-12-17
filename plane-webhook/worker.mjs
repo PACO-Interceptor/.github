@@ -1,10 +1,13 @@
 // Cloudflare Worker that receives Plane's webhook and, when a person changed the
-// state, title, assignees or labels of the work item of a GitHub issue, starts the
-// sync workflow in the repository of that issue. It never touches the issue itself: the workflow does,
-// with its own token.
+// work item of a GitHub issue or asked for an issue with a repository label, starts
+// the sync workflow in the repository of that issue. It never touches the issue
+// itself: the workflow does, with its own token.
 //
 // Environment: secrets PLANE_WEBHOOK_SECRET and GITHUB_APP_PRIVATE_KEY; variables
-// GITHUB_APP_ID, GITHUB_SYNC_USER_ID and REPOS ({"<owner>/<repo>": "<Plane project id>"}).
+// GITHUB_APP_ID, GITHUB_SYNC_USER_ID, REPOS ({"<owner>/<repo>": "<Plane project id>"})
+// and, optional, REPOSITORY_LABELS ({"<Plane label id>": "<owner>/<repo>"}), which
+// switches on for those repositories what goes beyond the state, title, assignees
+// and labels.
 import { decideDispatch, dispatch, verifySignature } from "./logic.mjs";
 
 const SIGNATURE_HEADER = "X-Plane-Signature";
@@ -33,6 +36,7 @@ export default {
     const decision = decideDispatch(JSON.parse(rawBody), {
       repos: JSON.parse(env.REPOS),
       githubSyncUserId: env.GITHUB_SYNC_USER_ID,
+      repositoryLabels: env.REPOSITORY_LABELS ? JSON.parse(env.REPOSITORY_LABELS) : {},
     });
     if (decision.ignore) {
       return new Response(`Ignored: ${decision.ignore}`, { status: STATUS_OK });

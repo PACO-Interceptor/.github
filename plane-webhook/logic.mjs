@@ -8,6 +8,10 @@ const WORKFLOW_FILE = "plane-sync.yml";
 const WORKFLOW_REF = "main";
 
 const WORK_ITEM_UPDATED_EVENT = "workitem.updated";
+const WORK_ITEM_CREATED_EVENT = "workitem.created";
+// Sent as `issue_number`: the workflow finds or creates the issue from the work
+// item. It is a value of an input that callers already declare.
+const ISSUE_NUMBER_FROM_WORK_ITEM = "0";
 // Keys of `previous_attributes` as Plane names them.
 const STATE_ATTRIBUTE = "state_id";
 const NAME_ATTRIBUTE = "name";
@@ -108,13 +112,85 @@ function previousValuesOfSyncedFields(previousAttributes) {
 }
 
 /**
- * Decides what a webhook delivery asks for.
+ * Ids of the labels that stand for a repository and can be on a work item of
+ * `projectId`: all of them, but the ones of a repository of another project.
+ */
+function repositoryLabelIdsOf(projectId, config) {
+  return Object.entries(config.repositoryLabels ?? {})
+    .filter(([, repo]) => !Object.hasOwn(config.repos, repo) || config.repos[repo] === projectId)
+    .map(([labelId]) => labelId);
+}
+
+/** Says whether something new is enabled for `repo`, that is, a label stands for it. */
+function hasRepositoryLabel(repo, config) {
+  return Object.values(config.repositoryLabels ?? {}).includes(repo);
+}
+
+/**
+ * Decides whether a delivery about a work item without issue asks for one.
+ * Returns `{repo, inputs}` or `{ignore: reason}`, like `decideDispatch`.
+ */
+function decideIssueCreation(payload, config) {
+  const workItem = payload.data;
+  if (payload.event === WORK_ITEM_UPDATED_EVENT) {
+    const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+    const mayNowAskForIssue = [ID_LIST_ATTRIBUTES.labels, STATE_ATTRIBUTE]
+      .some((attribute) => Object.hasOwn(previousAttributes, attribute));
+    if (!mayNowAskForIssue) return { ignore: "neither the labels nor the state changed" };
+  }
+  // Read tolerantly: Plane names this list differently in different answers.
+  const labels = workItem.label_ids ?? workItem.labels;
+  const labelIds = Array.isArray(labels) ? labels.map((item) => String(item?.id ?? item)) : [];
+  const mappedLabelIds = Object.keys(config.repositoryLabels)
+    .filter((labelId) => labelIds.includes(labelId));
+  if (mappedLabelIds.length !== 1) {
+    return { ignore: "the work item does not have exactly one repository label" };
+  }
+  const [labelId] = mappedLabelIds;
+  const repo = config.repositoryLabels[labelId];
+  if (!Object.hasOwn(config.repos, repo)) {
+    return { ignore: "the repository is not enabled in REPOS" };
+  }
+  if (config.repos[repo] !== workItem.project_id) {
+    return { ignore: "the work item is not in the project of its repository" };
+  }
+  const author = workItem.updated_by_id ?? workItem.created_by_id;
+  if (author === config.githubSyncUserId) {
+    return { ignore: "the change was written by GitHub Sync" };
+  }
+  return {
+    repo,
+    inputs: {
+      work_item_id: String(workItem.id),
+      issue_number: ISSUE_NUMBER_FROM_WORK_ITEM,
+      plane_user_id: String(author ?? ""),
+      previous_values: JSON.stringify({
+        create_issue: labelId,
+        repository_labels: repositoryLabelIdsOf(workItem.project_id, config),
+      }),
+    },
+  };
+}
+
+/**
+ * Decides what a webhook delivery about a work item asks for.
  *
  * @param payload Parsed body of the delivery.
- * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, githubSyncUserId}`
+ * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, githubSyncUserId,
+ *   repositoryLabels: {"<Plane label id>": "<owner>/<repo>"}}`. Without
+ *   `repositoryLabels`, or for a repository that no label stands for, only the
+ *   state, title, assignees and labels of synced work items are sent.
  * @returns `{repo, inputs}` for the workflow to start, or `{ignore: reason}`.
  */
 export function decideDispatch(payload, config) {
+  const isWorkItemEvent = payload.event === WORK_ITEM_UPDATED_EVENT ||
+    payload.event === WORK_ITEM_CREATED_EVENT;
+  const workItemHasNoExternalLink = payload.data &&
+    !payload.data.external_source && !payload.data.external_id;
+  const someLabelIsMapped = Object.keys(config.repositoryLabels ?? {}).length > 0;
+  if (isWorkItemEvent && workItemHasNoExternalLink && someLabelIsMapped) {
+    return decideIssueCreation(payload, config);
+  }
   if (payload.event !== WORK_ITEM_UPDATED_EVENT) {
     return { ignore: `event is not ${WORK_ITEM_UPDATED_EVENT}` };
   }
@@ -156,6 +232,9 @@ export function decideDispatch(payload, config) {
   // Left out when only the state changed: without it the workflow only closes or
   // reopens, and a caller that does not declare the input keeps working.
   if (fieldsChanged) {
+    if (previousValues.labels && hasRepositoryLabel(repo, config)) {
+      previousValues.repository_labels = repositoryLabelIdsOf(workItem.project_id, config);
+    }
     inputs.previous_values = JSON.stringify(
       stateChanged ? { ...previousValues, state: true } : previousValues,
     );

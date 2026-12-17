@@ -21,7 +21,7 @@ const env = {
 };
 
 function signedStateChange() {
-  const body = JSON.stringify({
+  return signedDelivery({
     event: "workitem.updated",
     previous_attributes: { state_id: "old-state" },
     data: {
@@ -32,6 +32,11 @@ function signedStateChange() {
       updated_by_id: "a-person",
     },
   });
+}
+
+/** Builds the request Plane would send for `payload`. */
+function signedDelivery(payload) {
+  const body = JSON.stringify(payload);
   const signature = createHmac("sha256", env.PLANE_WEBHOOK_SECRET)
     .update(body)
     .digest("hex");
@@ -59,6 +64,26 @@ describe("worker", () => {
 
     assert.equal(response.status, 202);
     assert.equal(githubFetch.mock.callCount(), 3);
+  });
+
+  it("answers 202 to a new work item with the label of a repository in REPOSITORY_LABELS", async (context) => {
+    fakeGitHub(context, [
+      Response.json({ id: 99 }),
+      Response.json({ token: "installation-token" }, { status: 201 }),
+      new Response(null, { status: 204 }),
+    ]);
+    const envWithLabels = {
+      ...env,
+      REPOSITORY_LABELS: JSON.stringify({ "label-1": "PACO-Interceptor/example-repository" }),
+    };
+    const delivery = signedDelivery({
+      event: "workitem.created",
+      data: { id: "work-item-2", project_id: "project-1", labels: ["label-1"], created_by_id: "a-person" },
+    });
+
+    const response = await worker.fetch(delivery, envWithLabels);
+
+    assert.equal(response.status, 202);
   });
 
   it("answers 502 and logs the reason when the workflow cannot be started", async (context) => {
