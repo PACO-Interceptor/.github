@@ -310,8 +310,12 @@ export function decideDispatch(payload, config) {
     return { ignore: "the work item is not in the project of its repository" };
   }
   // The GitHub to Plane sync writes with this account: sending its changes
-  // back would be an echo.
-  if (workItem.updated_by_id === config.githubSyncUserId) {
+  // back would be an echo. Not for labels and assignees: Plane does not update
+  // updated_by_id when only they change, so it can still name GitHub Sync after
+  // a person changed them, and ignoring it lost that change. Their echo is
+  // harmless: the workflow finds the issue already has them and changes nothing.
+  const listsChanged = previousValues.labels !== undefined || previousValues.assignees !== undefined;
+  if (workItem.updated_by_id === config.githubSyncUserId && !listsChanged) {
     return { ignore: "the change was written by GitHub Sync" };
   }
   const inputs = {
