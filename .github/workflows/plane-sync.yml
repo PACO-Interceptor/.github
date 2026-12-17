@@ -25,7 +25,8 @@ name: Sync issues with Plane
 # - Title, assignees or labels of a work item changed in Plane (same dispatch, with
 #   `previous_values`): it copies that change to the issue (sixth job).
 # - Work item with the label of a repository in Plane (same dispatch, with the
-#   issue number 0): it creates the issue of that work item (seventh job).
+#   issue number 0): it creates the issue of that work item (seventh job). For
+#   the repositories with such a label, the sixth job also copies priority and dates.
 #   The same job copies the comments written in that work item to the issue.
 # - A job above failed: it opens an issue with the label `plane-sync-failure` in
 #   the calling repository, or comments on the one that is already open (last job).
@@ -249,6 +250,23 @@ env:
           end)
       | reduce .links[] as $link (.; .out += $link.text)
       | .out | gsub("\n{3,}"; "\n\n") | sub("\\A\\s+"; "") | sub("\\s+\\z"; "");
+
+    # Ids of the organization's issue fields `Priority`, `Start date` and `Target
+    # date`, by the name Plane gives them. They are written here because listing
+    # them needs an organization permission, which the token of a run cannot have.
+    def issue_field_ids: {priority: 48175544, start_date: 48175545, target_date: 48175546};
+    def priority_options: {urgent: "Urgent", high: "High", medium: "Medium", low: "Low"};
+
+    # From a work item and the names of the fields to copy: what to set on the
+    # issue and the ids of the fields to clear because they are empty in Plane.
+    def issue_field_changes($keys):
+      . as $work_item
+      | [$keys[] as $key
+         | if $work_item | has($key) | not then error("Plane did not return \($key) of the work item") else . end
+         | {field_id: issue_field_ids[$key],
+            value: (if $key == "priority" then priority_options[$work_item[$key] // "none"]
+                    elif $work_item[$key] then $work_item[$key][0:10] else null end)}]
+      | {set: map(select(.value != null)), clear: map(select(.value == null) | .field_id)};
 
     # The name of who wrote a comment of Plane, which mentions nobody.
     def comment_author($members):
@@ -1620,7 +1638,7 @@ jobs:
             echo "::warning::No member of the Plane project with the id of the input has a GitHub login as display name."
           fi
 
-      - name: Copy the title, assignees and labels of the work item to the issue
+      - name: Copy the changed fields of the work item to the issue
         env:
           PLANE_API_KEY: ${{ secrets.PLANE_API_KEY }}
           PLANE_WORKSPACE_SLUG: ${{ vars.PLANE_WORKSPACE_SLUG }}
@@ -1653,11 +1671,12 @@ jobs:
           # Slurped, so that two JSON values in a row are refused too.
           if ! jq -es --arg uuid "$uuid_pattern" '
             length == 1 and (.[0] | type == "object" and all(to_entries[];
-              if .key == "name" or .key == "state" then .value == true
+              if .key == "name" or .key == "state" or .key == "priority"
+                 or .key == "start_date" or .key == "target_date" then .value == true
               elif .key == "assignees" or .key == "labels" or .key == "repository_labels" then
                 .value | type == "array" and all(.[]; type == "string" and test($uuid))
               else false end))' <<<"$PREVIOUS_VALUES" > /dev/null; then
-            echo "::error::previous_values must be a JSON object with no keys but name and state (true) and assignees, labels and repository_labels (lists of ids)."
+            echo "::error::previous_values must be a JSON object with no keys but name, state, priority, start_date and target_date (true) and assignees, labels and repository_labels (lists of ids)."
             exit 1
           fi
 
@@ -1748,6 +1767,28 @@ jobs:
           }
 
           issue_path="repos/${GH_REPO}/issues/${ISSUE_NUMBER}"
+
+          changed_issue_fields=$(jq -c '[keys[] | select(. == "priority" or . == "start_date" or . == "target_date")]' <<<"$PREVIOUS_VALUES")
+          if [ "$changed_issue_fields" != "[]" ]; then
+            printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
+            field_changes=$(jq -c -L "$RUNNER_TEMP" --argjson keys "$changed_issue_fields" 'include "plane"; issue_field_changes($keys)' <<<"$work_item")
+            if jq -e '.set != []' <<<"$field_changes" > /dev/null; then
+              gh api --method POST "${issue_path}/issue-field-values" --input - > /dev/null \
+                <<<"$(jq -c '{issue_field_values: .set}' <<<"$field_changes")"
+            fi
+            for field_id in $(jq -r '.clear[]' <<<"$field_changes"); do
+              # GitHub answers 404 when the field has no value already.
+              error_file=$(mktemp)
+              if ! gh api --method DELETE "${issue_path}/issue-field-values/${field_id}" > /dev/null 2> "$error_file"; then
+                if ! grep -q 'HTTP 404' "$error_file"; then
+                  cat "$error_file" >&2
+                  exit 1
+                fi
+              fi
+              rm -f "$error_file"
+            done
+            echo "Copied $(jq -r 'join(", ")' <<<"$changed_issue_fields") of the work item to ${external_id}."
+          fi
 
           if changed name; then
             plane_title=$(jq -r '.name // ""' <<<"$work_item")
@@ -2175,6 +2216,14 @@ jobs:
             gh api --method POST "${issue_path}/labels" --input - > /dev/null \
               <<<"$(jq -n --arg name "$name" '{labels: [$name]}')"
           done
+
+          # A new issue has no values, so only what is set in Plane is written.
+          field_values=$(jq -c -L "$RUNNER_TEMP" '
+            include "plane";
+            {issue_field_values: issue_field_changes(["priority", "start_date", "target_date"]).set}' <<<"$work_item")
+          if [ "$field_values" != '{"issue_field_values":[]}' ]; then
+            gh api --method POST "${issue_path}/issue-field-values" --input - <<<"$field_values" > /dev/null
+          fi
 
       - name: Copy the comment of the work item to the issue
         if: contains(inputs.previous_values, '"comment"')
