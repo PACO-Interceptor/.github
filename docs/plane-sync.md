@@ -607,6 +607,8 @@ To check each half on its own:
   nothing and the label stays. A comment written in Plane while the resync is
   running can be posted twice. If another state change in Plane replaces the
   resync's waiting state job, the label is not removed and no failure is reported.
+  With an empty description in Plane, a resync empties the text of the issue; the
+  previous text stays in the edit history of the issue.
 - The workflow has the ids of the organization's issue fields `Priority`, `Start
   date` and `Target date` written in it (`issue_field_ids`), because listing them
   through the REST API needs an organization permission, which a workflow cannot
