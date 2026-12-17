@@ -67,9 +67,11 @@ env:
     # An issue body is some text and, optionally, a footer that belongs to the
     # sync: after a `---`, the comments the work item had before the issue
     # existed and the line with the link to the work item. The pattern is
-    # anchored to the end, because people write `---` too.
+    # anchored to the end, because people write `---` too. An issue without text
+    # has no `---`, and text typed into it later ends up right above the footer,
+    # which is then recognised by the comments or by the reference.
     def footer_pattern:
-      "(?:\\A\\s*(?:---\\s*)?|\\s*\\n---\\s*)(?<details><details><summary>Comments in Plane before this issue</summary>[\\s\\S]*</details>\\s*)?(?<line>Plane work item: \\[[^\\n]*)\\s*\\z";
+      "(?:\\A\\s*(?:---\\s*)?|\\s*\\n---\\s*|\\s*\\n(?=<details><summary>Comments in Plane before this issue</summary>|Plane work item: \\[[^\\n]*<!-- plane-sync work-item=))(?<details><details><summary>Comments in Plane before this issue</summary>[\\s\\S]*</details>\\s*)?(?<line>Plane work item: \\[[^\\n]*)\\s*\\z";
 
     def split_issue_body:
       (. // "") as $body
@@ -86,10 +88,8 @@ env:
 
     def issue_body_of($text; $details; $line):
       ($text | sub("\\s+\\z"; "")) as $trimmed
-      | if $trimmed == "" and $details == "" then $line
-        else (if $trimmed == "" then "" else $trimmed + "\n\n" end)
-          + "---\n" + (if $details == "" then "" else $details + "\n\n" end) + $line
-        end;
+      | (if $details == "" then $line else $details + "\n\n" + $line end) as $footer
+      | if $trimmed == "" then $footer else $trimmed + "\n\n---\n" + $footer end;
 
     # The link to the work item with the reference of the last synced description:
     # the hashes of the text of the issue and of the description in Plane.
