@@ -196,6 +196,50 @@ the issue, without a comment on it:
 | A label added | That label is added; if the repository lacks it, it is created with its colour in Plane |
 | A label removed | That label is removed; the ones that are only on GitHub stay |
 | Priority, start date or due date, only in a repository with a label in `REPOSITORY_LABELS` | The issue field `Priority`, `Start date` or `Target date` gets what the work item has now, and is cleared if it is empty (or `None`) in Plane |
+| Description, only in a repository listed in `DESCRIPTION_SYNC_REPOS` | Within about ten minutes, the text of the issue gets the description the work item has now (see [Description edited in Plane](#description-edited-in-plane)) |
+
+#### Description edited in Plane
+
+Plane's webhook is not enough to notice an edit of a description, so the Worker
+looks for them every five minutes, in the repositories listed in its variable
+`DESCRIPTION_SYNC_REPOS`. It starts a run only when the description is not the one
+the reference in the issue says was last synced, so a work item touched for any
+other reason starts nothing.
+
+The description is **not** copied, with a line in the log of the run and nothing
+else, when:
+
+- the text of the issue was edited on GitHub after the last sync,
+- the description has something an issue cannot show: an image, a table, a
+  checklist or any other block that is not plain formatted text, or
+- the issue has no reference of the last synced description, or its link to the
+  work item is not at the end of the text.
+
+The link to the work item and the collapsed section with earlier comments stay.
+A description that started as the text of an issue keeps that text as the
+Markdown it was, and what was added around it in Plane is translated like the
+description of a new issue.
+
+#### Resync
+
+Putting the label `resync` on a work item that has its issue copies the work item
+to the issue again: title, open or closed, description, assignees, labels,
+priority and dates (these two only with a label in `REPOSITORY_LABELS`), and the
+comments written in Plane that the issue does not have yet. Plane wins: the text
+of the issue is replaced even if it was edited on GitHub, or if there is no
+reference of the last synced description. What is never done:
+
+- A description with something an issue cannot show (an image, a table...) is
+  not copied; the rest of the resync is.
+- Assignees and labels that are only on GitHub are not removed, and comments that
+  are already in the issue are neither posted again nor updated.
+
+When it is done the label disappears from the work item. It is never copied to
+GitHub. If the run fails the label stays: once the cause is fixed, re-run the
+failed jobs, or remove the label and put it again.
+
+Each project needs its own label named `resync` (any case), with its id in the
+variable `RESYNC_LABELS` of the Worker.
 
 #### Creating an issue from Plane
 
@@ -217,7 +261,8 @@ label is not copied), and the line with the link back. The work item gets the li
   protected from edits of the issue (see Title and text).
 - A mention of a member becomes a mention on GitHub if the display name is a
   GitHub login. Any other `@` in the text notifies nobody.
-- Later edits of the description in Plane are not copied to the issue.
+- Later edits of the description in Plane are copied to the issue as described in
+  [Description edited in Plane](#description-edited-in-plane).
 
 This, and everything else that is switched on by `REPOSITORY_LABELS`, stays off
 for a repository that no label stands for. Renaming or recolouring a label in
@@ -245,7 +290,8 @@ How it works:
 2. The Worker checks Plane's signature and ignores everything that is not a
    change of a synced field of a synced work item of an enabled repository, or a
    work item that asks for an issue, and everything written by the account
-   `GitHub Sync`. For the rest, it starts `plane-sync.yml` in the repository of
+   `GitHub Sync` (but not the label `resync`: a label change leaves `updated_by_id`
+   as it was, so it may still name `GitHub Sync`). For the rest, it starts `plane-sync.yml` in the repository of
    the issue with `workflow_dispatch`, as a GitHub App whose only write
    permission is Actions. The input `previous_values` says what changed and which
    people or labels the work item had before; a work item whose issue is not
@@ -255,6 +301,13 @@ How it works:
    to that issue, reads what it has **now** in Plane and changes the issue with
    the token of the run: one job closes or reopens it, when the state changed,
    and another one copies the fields. The logs stay in the private repository.
+
+For descriptions there is no delivery to start from: a Cron Trigger runs the same
+Worker every five minutes. It asks Plane for the work items of each project of
+`DESCRIPTION_SYNC_REPOS`, keeps the ones updated in the last ten minutes, reads
+their issues as the App and compares the SHA-256 of each description with the one
+in the reference of its issue. When they differ it starts the same workflow, with
+`description` in `previous_values`. It stores nothing between runs.
 
 Because the run reads the current values:
 
@@ -349,10 +402,13 @@ The secrets below are only pasted where the steps say. Never write them in a
 file of a repository or in a message.
 
 1. **GitHub App.** Organization settings, Developer settings, GitHub Apps, New
-   GitHub App: no webhook, repository permission **Actions: Read and write** and
-   no other, installable only on this organization. Note its App ID, generate a
-   private key (a `.pem` file) and install the App only in the repositories that
-   must react to Plane.
+   GitHub App: no webhook, repository permissions **Actions: Read and write** and
+   **Issues: Read** and no other, installable only on this organization. Issues is
+   only used to notice descriptions edited in Plane: without it everything else
+   works. A permission added to an existing App also has to be accepted in the
+   installation of the organization. Note its App ID, generate a private key (a
+   `.pem` file) and install the App only in the repositories that must react to
+   Plane.
 2. **Worker.** The Cloudflare account (free plan) is registered with the email of
    the shared account `GitHub Sync`, so whoever can sign in as `GitHub Sync` can
    get into it and it does not depend on one person. Create a Worker from the
@@ -380,6 +436,18 @@ file of a repository or in a message.
      `{"<Plane label id>": "PACO-Interceptor/some-repository"}`. Add a repository
      here only once its caller runs a version of the workflow that knows the
      issue number `0`.
+   - `RESYNC_LABELS`, optional: a JSON list with the id of the label `resync` of
+     each Plane project, for example `["<Plane label id>"]`. Without it the label
+     does nothing. Add it only once the callers of that project run a version of
+     the workflow that knows the resync.
+   - `DESCRIPTION_SYNC_REPOS`, optional: a JSON list with the repositories of
+     `REPOS` whose descriptions edited in Plane are copied, for example
+     `["PACO-Interceptor/some-repository"]`. Empty or missing switches the check
+     off. Add a repository here only once its caller runs a version of the
+     workflow that knows `description`. It also needs:
+     - the secret `PLANE_API_KEY`: a personal access token of `GitHub Sync`, and
+     - a Cron Trigger with the schedule `*/5 * * * *` (the Worker's Settings,
+       Trigger events).
    - Secret `GITHUB_APP_PRIVATE_KEY`: the whole `.pem` file, as GitHub gave it.
 4. **Webhook.** Plane, workspace settings, Webhooks: create one with the URL of
    the Worker and only work item events and work item comment events (the second
@@ -469,6 +537,15 @@ settings.
   webhook. A webhook that was created again has a new secret.
 - **The Worker answers 200 `Ignored: ...`**: the answer says why, for example a
   repository that is missing from `REPOS` or has another project id there.
+- **Only descriptions do not arrive.** They do not come with the webhook but with
+  the Cron Trigger, and a failure there sends no email either. Look at the logs of
+  the Worker for its scheduled runs: none at all means that the Cron Trigger is
+  missing; `Could not get a token ... Issues: Read` that the App lacks the
+  permission or it was not accepted in the organization; `Plane answered 401` that
+  the secret `PLANE_API_KEY` of the Worker is not valid; `without description_html`
+  that Plane stopped including descriptions in the list of work items. If there
+  is a run in the Actions tab and the text did not change, the log of that run
+  says why it was not copied.
 
 To check each half on its own:
 
@@ -508,6 +585,31 @@ To check each half on its own:
   delivery about a labelled work item that already has its issue, or that is in
   Done, starts a run that uses three or four and creates nothing. An edit of the
   text of an issue can use one or two more than before, to read the description.
+- The check of descriptions uses one Plane request per project every five
+  minutes, and a run it starts uses five to seven. It only sees work items updated
+  in the last ten minutes: an edit made while the Cron Trigger was off for longer
+  is noticed the next time its work item is touched, or with a resync.
+- That check reads one page of 100 work items per project and asks Plane for the
+  last updated first. Whether Plane honours that order was not verified: if it
+  does not, everything works while the project has fewer than 100 work items, and
+  beyond that some edits are not noticed. It also relies on that list including
+  `description_html`, which was not verified either: without it the Worker logs a
+  warning and copies nothing. At most 15 work items are checked per run, because
+  the free plan of Cloudflare allows 50 subrequests.
+- A description edited in Plane whose copy is refused (the text was edited on
+  GitHub too, or it has an image) still differs from the reference, so it starts
+  a run that copies nothing, up to two times, and again whenever its work item is
+  touched.
+- The text of a description that started as the text of an issue is copied back
+  as it is, so a mention typed inside it in Plane notifies that person on GitHub.
+- A resync uses about eighteen Plane requests (one more for every further page of
+  labels or comments). It reads up to 10 pages of 100 comments on each side, and
+  with more it fails without posting any. On a work item without an issue it does
+  nothing and the label stays. A comment written in Plane while the resync is
+  running can be posted twice. If another state change in Plane replaces the
+  resync's waiting state job, the label is not removed and no failure is reported.
+  With an empty description in Plane, a resync empties the text of the issue; the
+  previous text stays in the edit history of the issue.
 - The workflow has the ids of the organization's issue fields `Priority`, `Start
   date` and `Target date` written in it (`issue_field_ids`), because listing them
   through the REST API needs an organization permission, which a workflow cannot
