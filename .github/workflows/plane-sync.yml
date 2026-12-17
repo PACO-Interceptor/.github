@@ -2143,7 +2143,10 @@ jobs:
               }' <<<"$work_item")
 
             # Read again right before creating: another run may have been faster.
-            if ! still_asks_for_issue "$(plane "$work_item_url")"; then
+            # On its own line: inside the condition a failure of Plane would not
+            # stop the script and would look like a work item that changed.
+            latest_before_create=$(plane "$work_item_url")
+            if ! still_asks_for_issue "$latest_before_create"; then
               echo "::notice::The work item changed while this run was working: nothing is created."
               exit 0
             fi
@@ -2355,7 +2358,10 @@ jobs:
             exit 0
           fi
           # A comment written while the issue was being created may already be in its footer.
-          if gh api "$issue_path" | jq -e --arg id "$comment_id" '.body // "" | contains("<!-- plane-comment-before=" + $id + " -->")' > /dev/null; then
+          # Read on its own line: inside the condition a failure of GitHub would
+          # not stop the script and the comment would be posted again.
+          issue_now=$(gh api "$issue_path")
+          if jq -e --arg id "$comment_id" '.body // "" | contains("<!-- plane-comment-before=" + $id + " -->")' <<<"$issue_now" > /dev/null; then
             echo "The comment is already in the text of ${external_id}."
             exit 0
           fi
