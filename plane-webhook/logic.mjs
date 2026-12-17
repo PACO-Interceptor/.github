@@ -175,14 +175,74 @@ function decideIssueCreation(payload, config) {
   };
 }
 
+/** Says whether `delivery` put one of the resync labels on its work item. */
+function addsResyncLabel(payload, config) {
+  const resyncLabels = config.resyncLabels ?? [];
+  if (resyncLabels.length === 0) return false;
+  const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+  const previousLabels = previousAttributes[ID_LIST_ATTRIBUTES.labels] ?? [];
+  if (!Object.hasOwn(previousAttributes, ID_LIST_ATTRIBUTES.labels) || !Array.isArray(previousLabels)) {
+    return false;
+  }
+  // Read tolerantly: Plane names this list differently in different answers.
+  const currentLabels = payload.data?.label_ids ?? payload.data?.labels;
+  if (!Array.isArray(currentLabels)) return false;
+  const idOf = (item) => String(item?.id ?? item);
+  const previousIds = previousLabels.map(idOf);
+  return currentLabels.map(idOf)
+    .some((id) => resyncLabels.includes(id) && !previousIds.includes(id));
+}
+
+/**
+ * Decides whether a delivery that put a resync label on a work item asks to copy
+ * the whole work item to its issue. Returns `{repo, inputs}`, `{ignore: reason}`,
+ * or null when it is not a resync and the delivery is decided as any other.
+ */
+function decideResync(payload, config) {
+  if (!addsResyncLabel(payload, config)) return null;
+  const workItem = payload.data;
+  if (workItem.external_source !== SYNCED_EXTERNAL_SOURCE) return null;
+  const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem.external_id ?? "");
+  if (!match) return null;
+  const [, repo, , issueNumber] = match;
+  if (!Object.hasOwn(config.repos, repo) || config.repos[repo] !== workItem.project_id) return null;
+  if (workItem.updated_by_id === config.githubSyncUserId) {
+    return { ignore: "the change was written by GitHub Sync" };
+  }
+  // With empty previous lists the workflow adds everything the work item has and
+  // removes nothing, so what is only on GitHub stays.
+  const previousValues = {
+    resync: true,
+    name: true,
+    state: true,
+    description: true,
+    assignees: [],
+    labels: [],
+  };
+  if (hasRepositoryLabel(repo, config)) {
+    for (const attribute of ISSUE_FIELD_ATTRIBUTES) previousValues[attribute] = true;
+    previousValues.repository_labels = repositoryLabelIdsOf(workItem.project_id, config);
+  }
+  return {
+    repo,
+    inputs: {
+      work_item_id: String(workItem.id),
+      issue_number: issueNumber,
+      plane_user_id: String(workItem.updated_by_id ?? ""),
+      previous_values: JSON.stringify(previousValues),
+    },
+  };
+}
+
 /**
  * Decides what a webhook delivery about a work item asks for.
  *
  * @param payload Parsed body of the delivery.
  * @param config `{repos: {"<owner>/<repo>": "<Plane project id>"}, githubSyncUserId,
- *   repositoryLabels: {"<Plane label id>": "<owner>/<repo>"}}`. Without
- *   `repositoryLabels`, or for a repository that no label stands for, only the
- *   state, title, assignees and labels of synced work items are sent.
+ *   repositoryLabels: {"<Plane label id>": "<owner>/<repo>"},
+ *   resyncLabels: ["<Plane label id>"]}`. Without `repositoryLabels`, or for a
+ *   repository that no label stands for, only the state, title, assignees and
+ *   labels of synced work items are sent. Without `resyncLabels` no resync is asked.
  * @returns `{repo, inputs}` for the workflow to start, or `{ignore: reason}`.
  */
 export function decideDispatch(payload, config) {
@@ -197,6 +257,9 @@ export function decideDispatch(payload, config) {
   if (payload.event !== WORK_ITEM_UPDATED_EVENT) {
     return { ignore: `event is not ${WORK_ITEM_UPDATED_EVENT}` };
   }
+  // Instead of the usual label change: one run that copies everything.
+  const resync = decideResync(payload, config);
+  if (resync) return resync;
   const previousAttributes = parsePreviousAttributes(payload.previous_attributes);
   if (!previousAttributes) {
     return { ignore: "neither the state nor a synced field changed" };

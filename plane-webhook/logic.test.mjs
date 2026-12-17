@@ -369,6 +369,114 @@ describe("decideDispatch with repository labels", () => {
   }
 });
 
+// The resync label starts a run that overwrites an issue with its work item, so
+// when it is sent, and when it is not, is always tested.
+describe("decideDispatch with a resync label", () => {
+  const REPO = "PACO-Interceptor/demo";
+  const PROJECT_ID = "project-1";
+  const RESYNC_LABEL = "00000000-0000-4000-8000-0000000000e1";
+  const OTHER_LABEL = "00000000-0000-4000-8000-0000000000e2";
+  const REPOSITORY_LABEL = "00000000-0000-4000-8000-0000000000e3";
+  const configWithoutResync = {
+    repos: { [REPO]: PROJECT_ID },
+    githubSyncUserId: "sync-user",
+  };
+  const config = { ...configWithoutResync, resyncLabels: [RESYNC_LABEL] };
+
+  function labelledWith({
+    before = [OTHER_LABEL],
+    now = [OTHER_LABEL, RESYNC_LABEL],
+    data = {},
+  } = {}) {
+    return {
+      event: "workitem.updated",
+      previous_attributes: { label_ids: before },
+      data: {
+        id: "work-item-1",
+        project_id: PROJECT_ID,
+        external_source: "github",
+        external_id: `${REPO}#7`,
+        updated_by_id: "a-person",
+        label_ids: now,
+        ...data,
+      },
+    };
+  }
+
+  const resyncValues = {
+    resync: true,
+    name: true,
+    state: true,
+    description: true,
+    assignees: [],
+    labels: [],
+  };
+
+  function assertResync(payload, usedConfig, expectedPreviousValues) {
+    const { repo, inputs } = decideDispatch(payload, usedConfig);
+    assert.equal(repo, REPO);
+    const { previous_values: previousValues, ...otherInputs } = inputs;
+    assert.deepEqual(otherInputs, {
+      work_item_id: "work-item-1",
+      issue_number: "7",
+      plane_user_id: "a-person",
+    });
+    assert.deepEqual(JSON.parse(previousValues), expectedPreviousValues);
+  }
+
+  it("asks for everything when the label is put on a synced work item", () => {
+    assertResync(labelledWith(), config, resyncValues);
+  });
+
+  it("asks for priority and dates too in a repository with a repository label", () => {
+    const usedConfig = { ...config, repositoryLabels: { [REPOSITORY_LABEL]: REPO } };
+    assertResync(labelledWith(), usedConfig, {
+      ...resyncValues,
+      priority: true,
+      start_date: true,
+      target_date: true,
+      repository_labels: [REPOSITORY_LABEL],
+    });
+  });
+
+  it("reads the current labels when they come as objects in labels", () => {
+    const payload = labelledWith({
+      data: { label_ids: undefined, labels: [{ id: RESYNC_LABEL }] },
+    });
+    assertResync(payload, config, resyncValues);
+  });
+
+  it("sends the usual label change when the resync label was already there", () => {
+    const payload = labelledWith({
+      before: [RESYNC_LABEL],
+      now: [RESYNC_LABEL, OTHER_LABEL],
+    });
+    const { inputs } = decideDispatch(payload, config);
+    assert.deepEqual(JSON.parse(inputs.previous_values), { labels: [RESYNC_LABEL] });
+  });
+
+  it("ignores the label when GitHub Sync put it", () => {
+    const payload = labelledWith({ data: { updated_by_id: "sync-user" } });
+    assert.match(decideDispatch(payload, config).ignore, /GitHub Sync/);
+  });
+
+  it("decides as before without resync labels in the configuration", () => {
+    const { inputs } = decideDispatch(labelledWith(), configWithoutResync);
+    assert.deepEqual(JSON.parse(inputs.previous_values), { labels: [OTHER_LABEL] });
+  });
+
+  const notResyncedCases = [
+    ["a work item of another project", { project_id: "project-2" }, /project/],
+    ["a repository that is not in REPOS", { external_id: "PACO-Interceptor/other#7" }, /not enabled/],
+    ["a work item from elsewhere", { external_source: "jira" }, /not synced/],
+  ];
+  for (const [name, data, reason] of notResyncedCases) {
+    it(`does not resync ${name}`, () => {
+      assert.match(decideDispatch(labelledWith({ data }), config).ignore, reason);
+    });
+  }
+});
+
 describe("decideCommentDispatches", () => {
   const DEMO_REPO = "PACO-Interceptor/demo";
   const SECOND_REPO = "PACO-Interceptor/second";

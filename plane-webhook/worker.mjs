@@ -7,7 +7,8 @@
 // GITHUB_APP_ID, GITHUB_SYNC_USER_ID, REPOS ({"<owner>/<repo>": "<Plane project id>"})
 // and, optional, REPOSITORY_LABELS ({"<Plane label id>": "<owner>/<repo>"}), which
 // switches on for those repositories what goes beyond the state, title, assignees
-// and labels.
+// and labels, and RESYNC_LABELS (["<Plane label id>"]), the ids of the label
+// `resync` of each project, which copies the whole work item to its issue.
 // On one line: the command that pastes both files together drops it with grep.
 import { decideCommentDispatches, decideDispatch, dispatch, isCommentEvent, verifySignature } from "./logic.mjs";
 
@@ -39,6 +40,7 @@ export default {
       repos: JSON.parse(env.REPOS),
       githubSyncUserId: env.GITHUB_SYNC_USER_ID,
       repositoryLabels: env.REPOSITORY_LABELS ? JSON.parse(env.REPOSITORY_LABELS) : {},
+      resyncLabels: env.RESYNC_LABELS ? JSON.parse(env.RESYNC_LABELS) : [],
     };
     const decision = isCommentEvent(payload)
       ? decideCommentDispatches(payload, config)
