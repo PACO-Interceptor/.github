@@ -8,7 +8,8 @@
 // and, optional, REPOSITORY_LABELS ({"<Plane label id>": "<owner>/<repo>"}), which
 // switches on for those repositories what goes beyond the state, title, assignees
 // and labels.
-import { decideDispatch, dispatch, verifySignature } from "./logic.mjs";
+// On one line: the command that pastes both files together drops it with grep.
+import { decideCommentDispatches, decideDispatch, dispatch, isCommentEvent, verifySignature } from "./logic.mjs";
 
 const SIGNATURE_HEADER = "X-Plane-Signature";
 const STATUS_OK = 200;
@@ -33,22 +34,34 @@ export default {
       return new Response("Invalid signature", { status: STATUS_UNAUTHORIZED });
     }
 
-    const decision = decideDispatch(JSON.parse(rawBody), {
+    const payload = JSON.parse(rawBody);
+    const config = {
       repos: JSON.parse(env.REPOS),
       githubSyncUserId: env.GITHUB_SYNC_USER_ID,
       repositoryLabels: env.REPOSITORY_LABELS ? JSON.parse(env.REPOSITORY_LABELS) : {},
-    });
+    };
+    const decision = isCommentEvent(payload)
+      ? decideCommentDispatches(payload, config)
+      : decideDispatch(payload, config);
     if (decision.ignore) {
+      // Logged too: the body of the answer is only seen from Plane.
+      console.log(`Ignored: ${decision.ignore}`);
       return new Response(`Ignored: ${decision.ignore}`, { status: STATUS_OK });
     }
 
-    try {
-      // Wrapped: in Workers, `fetch` called with another `this` throws.
-      await dispatch(decision.repo, decision.inputs, env, (...args) => fetch(...args));
-    } catch (error) {
+    let someDispatchFailed = false;
+    for (const { repo, inputs } of decision.dispatches ?? [decision]) {
+      try {
+        // Wrapped: in Workers, `fetch` called with another `this` throws.
+        await dispatch(repo, inputs, env, (...args) => fetch(...args));
+      } catch (error) {
+        console.error(`Could not start the workflow of ${repo}: ${error.message}`);
+        someDispatchFailed = true;
+      }
+    }
+    if (someDispatchFailed) {
       // 502 makes Plane retry, which covers a passing failure; repeating a
-      // dispatch is harmless because the workflow reads the current state.
-      console.error(`Could not start the workflow of ${decision.repo}: ${error.message}`);
+      // dispatch is harmless because the workflow reads the current values.
       return new Response("Could not start the workflow", { status: STATUS_BAD_GATEWAY });
     }
     return new Response("Workflow started", { status: STATUS_ACCEPTED });

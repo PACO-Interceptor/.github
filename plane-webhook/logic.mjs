@@ -242,6 +242,80 @@ export function decideDispatch(payload, config) {
   return { repo, inputs };
 }
 
+// Plane documents `workitem.comment.<action>`; the older names are accepted too.
+const COMMENT_EVENT_PATTERN = /^(workitem|work_item|issue)[._]comment/i;
+
+/** Says whether a delivery is about a comment of a work item. */
+export function isCommentEvent(payload) {
+  return COMMENT_EVENT_PATTERN.test(payload.event ?? "");
+}
+
+/**
+ * Reads from a comment delivery what is needed to route it. Read tolerantly: a
+ * deletion brings the comment in `previous_attributes`, and the comment comes
+ * inside `data.comment` next to the id of its work item, or flat.
+ */
+function readComment(payload) {
+  const data = payload.data ?? {};
+  const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+  const isFlatInData = Object.keys(data).length > 0;
+  const comment = data.comment ?? previousAttributes.comment ??
+    (isFlatInData ? data : previousAttributes);
+  return {
+    id: comment.id,
+    workItemId: comment.issue_id ?? comment.issue ?? comment.work_item_id ??
+      comment.work_item ?? (data.comment ? data.id : undefined),
+    projectId: comment.project_id ?? comment.project ?? data.project_id,
+    authorId: comment.actor_id ?? comment.actor ?? comment.created_by_id ?? comment.created_by,
+    externalSource: comment.external_source,
+  };
+}
+
+/**
+ * Decides what a webhook delivery about a comment asks for.
+ *
+ * @param payload Parsed body of the delivery.
+ * @param config As in `decideDispatch`.
+ * @returns `{dispatches: [{repo, inputs}]}`, one per repository that may have the
+ *   issue of the work item (the workflow finds out which), or `{ignore: reason}`.
+ */
+export function decideCommentDispatches(payload, config) {
+  const comment = readComment(payload);
+  if (!comment.id || !comment.workItemId) {
+    // Only the names of the keys: they show the real shape in the logs of the
+    // Worker without logging what somebody wrote.
+    const previousAttributes = parsePreviousAttributes(payload.previous_attributes) ?? {};
+    const keys = {
+      data: Object.keys(payload.data ?? {}),
+      "data.comment": Object.keys(payload.data?.comment ?? {}),
+      previous_attributes: Object.keys(previousAttributes),
+    };
+    return { ignore: `the ids of the comment could not be read; keys: ${JSON.stringify(keys)}` };
+  }
+  if (comment.externalSource === SYNCED_EXTERNAL_SOURCE) {
+    return { ignore: "the comment was copied from GitHub" };
+  }
+  if (comment.authorId === config.githubSyncUserId) {
+    return { ignore: "the comment was written by GitHub Sync" };
+  }
+  const repos = Object.entries(config.repos)
+    .filter(([repo, projectId]) => hasRepositoryLabel(repo, config) &&
+      (comment.projectId === undefined || comment.projectId === projectId))
+    .map(([repo]) => repo);
+  if (repos.length === 0) {
+    return { ignore: "no repository of the project of the comment is in REPOSITORY_LABELS" };
+  }
+  const previousValues = { comment: String(comment.id) };
+  if (/created$/i.test(payload.event)) previousValues.created = true;
+  const inputs = {
+    work_item_id: String(comment.workItemId),
+    issue_number: ISSUE_NUMBER_FROM_WORK_ITEM,
+    plane_user_id: String(comment.authorId ?? ""),
+    previous_values: JSON.stringify(previousValues),
+  };
+  return { dispatches: repos.map((repo) => ({ repo, inputs })) };
+}
+
 function bytesToBase64Url(bytes) {
   const binary = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");

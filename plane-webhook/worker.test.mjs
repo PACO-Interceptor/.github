@@ -86,6 +86,49 @@ describe("worker", () => {
     assert.equal(response.status, 202);
   });
 
+  function signedCommentForTwoRepositories() {
+    return signedDelivery({
+      event: "workitem.comment.created",
+      data: { id: "work-item-1", comment: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person" } },
+    });
+  }
+  const envWithTwoLabelledRepositories = {
+    ...env,
+    REPOS: JSON.stringify({ "PACO-Interceptor/first": "project-1", "PACO-Interceptor/second": "project-1" }),
+    REPOSITORY_LABELS: JSON.stringify({ "label-1": "PACO-Interceptor/first", "label-2": "PACO-Interceptor/second" }),
+  };
+
+  it("starts the workflow of every repository a comment may belong to", async (context) => {
+    const githubFetch = fakeGitHub(context, [
+      Response.json({ id: 99 }),
+      Response.json({ token: "installation-token" }, { status: 201 }),
+      new Response(null, { status: 204 }),
+      Response.json({ id: 99 }),
+      Response.json({ token: "installation-token" }, { status: 201 }),
+      new Response(null, { status: 204 }),
+    ]);
+
+    const response = await worker.fetch(signedCommentForTwoRepositories(), envWithTwoLabelledRepositories);
+
+    assert.equal(response.status, 202);
+    assert.equal(githubFetch.mock.callCount(), 6);
+  });
+
+  it("tries the other repositories and answers 502 when one workflow cannot be started", async (context) => {
+    const githubFetch = fakeGitHub(context, [
+      new Response('{"message":"Not Found"}', { status: 404 }),
+      Response.json({ id: 99 }),
+      Response.json({ token: "installation-token" }, { status: 201 }),
+      new Response(null, { status: 204 }),
+    ]);
+    context.mock.method(console, "error", () => {});
+
+    const response = await worker.fetch(signedCommentForTwoRepositories(), envWithTwoLabelledRepositories);
+
+    assert.equal(response.status, 502);
+    assert.equal(githubFetch.mock.callCount(), 4);
+  });
+
   it("answers 502 and logs the reason when the workflow cannot be started", async (context) => {
     fakeGitHub(context, [new Response('{"message":"Not Found"}', { status: 404 })]);
     const errorLog = context.mock.method(console, "error", () => {});

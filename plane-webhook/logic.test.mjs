@@ -6,6 +6,7 @@ import { createHmac, generateKeyPairSync, verify } from "node:crypto";
 import { describe, it } from "node:test";
 
 import {
+  decideCommentDispatches,
   decideDispatch,
   dispatch,
   githubAppJwt,
@@ -346,6 +347,122 @@ describe("decideDispatch with repository labels", () => {
       assert.doesNotMatch(JSON.stringify(decideDispatch(payload, config)), /repository_labels/);
     });
   }
+});
+
+describe("decideCommentDispatches", () => {
+  const DEMO_REPO = "PACO-Interceptor/demo";
+  const SECOND_REPO = "PACO-Interceptor/second";
+  const config = {
+    repos: {
+      [DEMO_REPO]: "project-1",
+      [SECOND_REPO]: "project-1",
+      "PACO-Interceptor/without-label": "project-1",
+      "PACO-Interceptor/elsewhere": "project-2",
+    },
+    githubSyncUserId: "sync-user",
+    repositoryLabels: {
+      "label-1": DEMO_REPO,
+      "label-2": SECOND_REPO,
+      "label-3": "PACO-Interceptor/elsewhere",
+    },
+  };
+
+  /** A delivery with the shape Plane documents; `comment` overrides keys of the comment. */
+  function commentEvent(action, comment = {}) {
+    return {
+      event: `workitem.comment.${action}`,
+      data: {
+        id: "work-item-1",
+        comment: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person", ...comment },
+      },
+    };
+  }
+
+  function expectedFor(repos, previousValues) {
+    return {
+      dispatches: repos.map((repo) => ({
+        repo,
+        inputs: {
+          work_item_id: "work-item-1",
+          issue_number: "0",
+          plane_user_id: "a-person",
+          previous_values: JSON.stringify(previousValues),
+        },
+      })),
+    };
+  }
+
+  const allLabelledRepos = [DEMO_REPO, SECOND_REPO, "PACO-Interceptor/elsewhere"];
+
+  it("asks every repository with a label, because the delivery does not name the project", () => {
+    assert.deepEqual(
+      decideCommentDispatches(commentEvent("created"), config),
+      expectedFor(allLabelledRepos, { comment: "comment-1", created: true }),
+    );
+  });
+
+  it("asks only the repositories of the project when the delivery names it", () => {
+    assert.deepEqual(
+      decideCommentDispatches(commentEvent("created", { project_id: "project-1" }), config),
+      expectedFor([DEMO_REPO, SECOND_REPO], { comment: "comment-1", created: true }),
+    );
+  });
+
+  it("does not say that an edited comment was created", () => {
+    assert.deepEqual(
+      decideCommentDispatches(commentEvent("updated"), config),
+      expectedFor(allLabelledRepos, { comment: "comment-1" }),
+    );
+  });
+
+  it("reads a deleted comment from previous_attributes", () => {
+    const payload = {
+      event: "workitem.comment.deleted",
+      data: {},
+      previous_attributes: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person" },
+    };
+    assert.deepEqual(
+      decideCommentDispatches(payload, config),
+      expectedFor(allLabelledRepos, { comment: "comment-1" }),
+    );
+  });
+
+  it("reads a comment that comes flat in data", () => {
+    const payload = {
+      event: "workitem.comment.created",
+      data: { id: "comment-1", issue_id: "work-item-1", actor_id: "a-person" },
+    };
+    assert.deepEqual(
+      decideCommentDispatches(payload, config),
+      expectedFor(allLabelledRepos, { comment: "comment-1", created: true }),
+    );
+  });
+
+  // Without these two the copy of a GitHub comment would come back to GitHub.
+  const ignoredCases = [
+    ["a comment copied from GitHub", commentEvent("created", { external_source: "github" }), config, /copied from GitHub/],
+    ["a comment of GitHub Sync", commentEvent("created", { actor_id: "sync-user" }), config, /GitHub Sync/],
+    ["a comment of a project without labelled repositories", commentEvent("created", { project_id: "project-3" }), config, /REPOSITORY_LABELS/],
+    ["a comment without REPOSITORY_LABELS", commentEvent("created"), { repos: config.repos, githubSyncUserId: "sync-user" }, /REPOSITORY_LABELS/],
+  ];
+  for (const [name, payload, usedConfig, reason] of ignoredCases) {
+    it(`ignores ${name}`, () => {
+      const decision = decideCommentDispatches(payload, usedConfig);
+      assert.deepEqual(Object.keys(decision), ["ignore"]);
+      assert.match(decision.ignore, reason);
+    });
+  }
+
+  it("says which keys came, and none of their values, when the ids cannot be read", () => {
+    const payload = {
+      event: "workitem.comment.deleted",
+      data: {},
+      previous_attributes: { id: "comment-1", comment_stripped: "private text" },
+    };
+    const { ignore } = decideCommentDispatches(payload, config);
+    assert.match(ignore, /comment_stripped/);
+    assert.doesNotMatch(ignore, /private text/);
+  });
 });
 
 function decodeBase64UrlJson(segment) {
