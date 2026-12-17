@@ -179,7 +179,7 @@ describe("decideDispatch", () => {
     ["null previous_attributes", { previous_attributes: null }, /state/],
     ["an empty previous_attributes string", { previous_attributes: "{}" }, /state/],
     ["an unreadable previous_attributes string", { previous_attributes: "{" }, /state/],
-    ["a change of another field", { previous_attributes: { priority: "none" } }, /state/],
+    ["a change of another field", { previous_attributes: { estimate_point: null } }, /state/],
     ["a work item from elsewhere", { data: { external_source: null } }, /not synced/],
     ["no external_id", { data: { external_id: null } }, /external_id/],
     ["an external_id without number", { data: { external_id: REPO } }, /external_id/],
@@ -330,6 +330,26 @@ describe("decideDispatch with repository labels", () => {
     const { inputs } = decideDispatch(syncedWith(DEMO_REPO, { label_ids: [] }), usedConfig);
     assert.deepEqual(JSON.parse(inputs.previous_values).repository_labels, [DEMO_LABEL]);
   });
+
+  const issueFieldCases = [
+    ["the priority", { priority: "none" }, { priority: true }],
+    ["the start date", { start_date: null }, { start_date: true }],
+    ["the due date", { target_date: "2026-12-01" }, { target_date: true }],
+  ];
+  for (const [name, previousAttributes, expectedPreviousValues] of issueFieldCases) {
+    it(`says that ${name} of a synced work item changed`, () => {
+      const { inputs } = decideDispatch(syncedWith(DEMO_REPO, previousAttributes), config);
+      assert.equal(inputs.issue_number, "7");
+      assert.deepEqual(JSON.parse(inputs.previous_values), expectedPreviousValues);
+    });
+
+    it(`ignores a change of ${name} in a repository that is not in the variable`, () => {
+      assert.match(
+        decideDispatch(syncedWith(OTHER_REPO, previousAttributes), config).ignore,
+        /synced field/,
+      );
+    });
+  }
 
   // The switch: a repository that is not in the variable gets what it got before.
   const unchangedCases = [

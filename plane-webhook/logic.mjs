@@ -17,6 +17,9 @@ const STATE_ATTRIBUTE = "state_id";
 const NAME_ATTRIBUTE = "name";
 // Lists of ids, by the key they get in the input `previous_values`.
 const ID_LIST_ATTRIBUTES = { assignees: "assignee_ids", labels: "label_ids" };
+// The organization's issue fields, named as Plane names them. Only sent for
+// repositories that have a repository label.
+const ISSUE_FIELD_ATTRIBUTES = ["priority", "start_date", "target_date"];
 const SYNCED_EXTERNAL_SOURCE = "github";
 // The number must end the id: comments synced to Plane have longer ids.
 const ISSUE_EXTERNAL_ID_PATTERN = new RegExp(
@@ -200,19 +203,27 @@ export function decideDispatch(payload, config) {
   }
   const stateChanged = Object.hasOwn(previousAttributes, STATE_ATTRIBUTE);
   const previousValues = previousValuesOfSyncedFields(previousAttributes);
-  const fieldsChanged = Object.keys(previousValues).length > 0;
-  if (!stateChanged && !fieldsChanged) {
-    return { ignore: "neither the state nor a synced field changed" };
+  // Whether these count is only known once the repository is.
+  const changedIssueFields = ISSUE_FIELD_ATTRIBUTES
+    .filter((attribute) => Object.hasOwn(previousAttributes, attribute));
+  const nothingSynced = { ignore: "neither the state nor a synced field changed" };
+  if (!stateChanged && Object.keys(previousValues).length === 0 && changedIssueFields.length === 0) {
+    return nothingSynced;
   }
   const workItem = payload.data;
   if (workItem?.external_source !== SYNCED_EXTERNAL_SOURCE) {
     return { ignore: "the work item is not synced from GitHub" };
   }
-  const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem.external_id ?? "");
+  const match = ISSUE_EXTERNAL_ID_PATTERN.exec(workItem?.external_id ?? "");
   if (!match) {
     return { ignore: `external_id is not an issue of ${ORGANIZATION}` };
   }
   const [, repo, , issueNumber] = match;
+  if (hasRepositoryLabel(repo, config)) {
+    for (const attribute of changedIssueFields) previousValues[attribute] = true;
+  }
+  const fieldsChanged = Object.keys(previousValues).length > 0;
+  if (!stateChanged && !fieldsChanged) return nothingSynced;
   if (!Object.hasOwn(config.repos, repo)) {
     return { ignore: "the repository is not enabled in REPOS" };
   }
