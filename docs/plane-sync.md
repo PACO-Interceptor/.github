@@ -47,9 +47,11 @@ kept. If the label is still there after a few minutes, the run failed: see
 [If a step fails](#if-a-step-fails).
 
 **Good to know.** The label `resync` is never copied to GitHub. An `@` typed in a
-description in Plane may notify that person on GitHub. Images, tables and
-checklists are not copied in either direction. Issues with the label
-`plane-sync-failure` are not synced.
+description in Plane may notify that person on GitHub. The text of an issue
+and its comments appear in Plane formatted as on GitHub (headings, bold, lists,
+links, code, quotes and tables); an image appears as a link and a checkbox as ☐
+or ☑. From Plane to GitHub, images, tables and checklists are not copied. Issues
+with the label `plane-sync-failure` are not synced.
 
 ## What it does
 
@@ -77,23 +79,35 @@ The title overwrites the one in Plane. The text is **not** copied, with a warnin
 in the log of the run and nothing else, when:
 
 - the description in Plane was edited after the last sync, or
-- the description in Plane has something the copy would delete: an image, a
-  table, a checklist or any other block that is not plain formatted text.
+- the issue has no reference (see below) and the description in Plane has
+  something the copy would delete: an image, a table, a checklist or any other
+  block that is not plain formatted text. With a reference, a description that
+  is the one last synced only has what came from GitHub, so nothing is lost.
 
 Both are decided with the reference kept in the line with the link to the work
 item: the SHA-256 of the text of the issue and of the description in Plane as
 they were last synced. An issue synced before the reference existed has none:
 its next edit is copied as always and leaves the reference.
 
-In an issue created from Plane, the copied description starts with `Created from
-Plane` instead of the author.
+The text is copied as GitHub shows it: the workflow asks GitHub's Markdown API
+(`POST /markdown`, mode `gfm`, in the context of the repository) for its HTML and
+keeps only what Plane's editor shows, without classes or attributes (a link keeps
+its target if it is `http`, `https` or `mailto`). The permalinks of headings are
+dropped, a checkbox of a task list becomes ☐ or ☑ and an image becomes its
+alternative text inside the link GitHub puts around it. The description starts
+with `Written by <author> in <issue>`, or `Created in Plane in <issue>` in an
+issue created from Plane: that header tells later runs that the text is
+rendered. If GitHub does not answer, the text goes in a `<pre>` as it is, under
+the header of earlier versions, `Opened by` or `Created from Plane`, with a
+warning in the log.
 
 ### Comments
 
 A new comment on an issue is copied to its work item as an internal comment,
 with the author's GitHub login and a link to the original; editing or deleting
 it on GitHub does the same in Plane. In Plane its author is the owner of the API
-key. Every comment written from a person's account is copied, whatever tool
+key. Its text is rendered as for the description (see Title and text). Every
+comment written from a person's account is copied, whatever tool
 wrote it; comments of bot accounts are not, nor are pull request comments,
 comments that existed before this, or (in a public repository) those of people
 outside the team. For comments written in Plane, see
@@ -260,9 +274,13 @@ else, when:
   work item is not at the end of the text.
 
 The link to the work item and the collapsed section with earlier comments stay.
-A description that started as the text of an issue keeps that text as the
-Markdown it was, and what was added around it in Plane is translated like the
-description of a new issue.
+A description that started as the text of an issue loses its header. If the
+text was rendered (header `Written by` or `Created in Plane`), the rest is
+translated to Markdown like the description of a new issue, so formatting that
+the translation does not know (nested lists, the language of a code block,
+mentions, which become links) may come back different from what was typed on
+GitHub. If it is in a `<pre>` (header of earlier versions), that text is kept as
+the Markdown it was, and only what was added around it in Plane is translated.
 
 #### Resync
 
@@ -712,8 +730,12 @@ To check each half on its own:
   edit as its title is copied only at the next edit of the text.
 - If the state changes but the comment fails, a re-run finds the work item
   already in the target state and does not comment again.
-- The description of the work item is the issue text inside a `<pre>` block, so
-  Markdown is shown as plain text.
+- The description of the work item is the issue text rendered by GitHub, so a
+  copy back to GitHub after an edit in Plane is a translation of that HTML, not
+  the original Markdown (see Description edited in Plane). A table that came from
+  GitHub keeps the description from being copied back, as one added in Plane.
+  Descriptions written before the text was rendered still have it in a `<pre>`
+  and are translated as before.
 - The state job has no author filter, because it only touches work items that
   already exist.
 - For opened issues: in a private repository every issue is sent, because only people with access
