@@ -278,14 +278,15 @@ env:
           elif $entity | startswith("#") then [$entity[1:] | sub("\\A0+(?=[0-9])"; "") | tonumber] | implode
           else named_html_entities[$entity] // "&\($entity);" end);
 
-    # The first paragraph of a description written by this workflow.
+    # The first paragraph of a description written by this workflow. Plane may
+    # wrap the whole description in a <div>.
     def description_header_pattern:
-      "\\A\\s*<p\\b[^>]*>(?:<[^>]*>)*(?:Opened by|Created from Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
+      "\\A\\s*(?:<div\\b[^>]*>\\s*)*<p\\b[^>]*>(?:<[^>]*>)*(?:Opened by|Created from Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
 
     # The first paragraph of a description written by this workflow with the
     # text of the issue rendered by GitHub, instead of inside a <pre>.
     def rendered_description_header_pattern:
-      "\\A\\s*<p\\b[^>]*>(?:<[^>]*>)*(?:Written by|Created in Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
+      "\\A\\s*(?:<div\\b[^>]*>\\s*)*<p\\b[^>]*>(?:<[^>]*>)*(?:Written by|Created in Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
 
     # A description of Plane as the text of its issue. One written by this
     # workflow with the rendered text is translated back as a whole, header left
