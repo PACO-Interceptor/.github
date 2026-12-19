@@ -282,13 +282,22 @@ env:
     def description_header_pattern:
       "\\A\\s*<p\\b[^>]*>(?:<[^>]*>)*(?:Opened by|Created from Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
 
+    # The first paragraph of a description written by this workflow with the
+    # text of the issue rendered by GitHub, instead of inside a <pre>.
+    def rendered_description_header_pattern:
+      "\\A\\s*<p\\b[^>]*>(?:<[^>]*>)*(?:Written by|Created in Plane)\\b(?:(?!</p>)[\\s\\S])*#[0-9]+(?:(?!</p>)[\\s\\S])*</p>";
+
     # A description of Plane as the text of its issue. One written by this
-    # workflow has the original text of the issue, which is already Markdown, in
-    # its first <pre> (Plane's editor may add a <code> inside): that is taken as
-    # it is, and only what was added around it is translated.
+    # workflow with the rendered text is translated back as a whole, header left
+    # out. One written by an earlier version of this workflow has the original
+    # text of the issue, which is already Markdown, in its first <pre> (Plane's
+    # editor may add a <code> inside): that is taken as it is, and only what was
+    # added around it is translated.
     def issue_text_of_description($members):
       (. // "") as $html
-      | if $html | test(description_header_pattern) | not then plane_html_to_markdown($members)
+      | if $html | test(rendered_description_header_pattern) then
+          $html | sub(rendered_description_header_pattern; "") | plane_html_to_markdown($members)
+        elif $html | test(description_header_pattern) | not then plane_html_to_markdown($members)
         else
           ($html | sub(description_header_pattern; "")) as $rest
           | ([$rest | match("<pre\\b[^>]*>(?:\\s*<code\\b[^>]*>)?([\\s\\S]*?)(?:</code>\\s*)?</pre>")] | .[0]) as $block
@@ -300,6 +309,50 @@ env:
               | map(select(test("\\S"))) | join("\n\n")
             end
         end;
+
+    # Tags of GitHub's rendered Markdown that are kept, without their attributes
+    # (a link keeps its target). The rest are dropped and their text kept.
+    def kept_rendered_tags:
+      ["p", "br", "strong", "b", "em", "i", "u", "s", "del", "code", "pre", "a", "ul", "ol", "li",
+       "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "hr",
+       "table", "thead", "tbody", "tr", "th", "td"];
+
+    # HTML that GitHub rendered from Markdown, reduced to what Plane's editor
+    # shows: no classes, no permalinks of headings, a checkbox as a character
+    # and an image as its alternative text, inside the link GitHub puts on it.
+    def plane_html_of_github_html:
+      reduce ((. // "") | html_tokens[]) as $token (
+        {out: "", skip: null};
+        ($token | tag_name) as $name
+        | if .skip != null then
+            if $name == .skip.name and ($token | endswith("/>") | not) then
+              .skip.depth += (if $token | is_closing_tag then -1 else 1 end)
+              | if .skip.depth == 0 then .skip = null else . end
+            else . end
+          elif $token | startswith("<!--") then .
+          elif $name == null then .out += $token
+          elif $token | is_closing_tag then
+            if any(kept_rendered_tags[]; . == $name) then .out += "</\($name)>"
+            elif $name == "summary" then .out += "</b></p>"
+            else . end
+          elif $name == "svg" or ($name == "a" and ($token | attribute("class") // "" | test("(^|\\s)anchor(\\s|$)"))) then
+            .skip = {name: $name, depth: 1}
+          elif $name == "input" then
+            .out += (if $token | test("\\schecked\\b") then "☑" else "☐" end)
+          elif $name == "img" then
+            .out += (($token | attribute("alt") // "" | select(test("\\S"))) // "image")
+          elif $name == "a" then
+            ($token | attribute("href") // "" | html_unescape | link_target) as $href
+            | .out += (if $href == null then "<a>" else "<a href=\"\($href | @html)\">" end)
+          elif any(kept_rendered_tags[]; . == $name) then .out += "<\($name)>"
+          elif $name == "summary" then .out += "<p><b>"
+          else . end)
+      | .out | gsub("<a>(?<text>[\\s\\S]*?)</a>"; .text);
+
+    # The description of a work item for the text of an issue: a header and the
+    # text as GitHub renders it. $rendered is GitHub's HTML.
+    def rendered_description($header; $rendered):
+      $header + ($rendered | plane_html_of_github_html);
 
     # Ids of the organization's issue fields `Priority`, `Start date` and `Target
     # date`, by the name Plane gives them. They are written here because listing
@@ -378,6 +431,19 @@ jobs:
           # The repository goes in the id because two repos share one Plane
           # project and their issue numbers collide.
           external_id="${GH_REPO}#${ISSUE_NUMBER}"
+
+          # GitHub's HTML of a Markdown text, as the issue shows it. Fails if GitHub
+          # does not answer, and the caller then puts the text in a <pre> as it is.
+          render_markdown() {
+            local html
+            if [ -z "${1//[[:space:]]/}" ]; then return 0; fi
+            if ! html=$(jq -n --arg text "$1" --arg context "$GH_REPO" '{text: $text, mode: "gfm", context: $context}' \
+                | gh api --method POST markdown --input - 2> /dev/null); then
+              echo "::warning::GitHub did not render the Markdown of ${external_id}: it goes to Plane as plain text." >&2
+              return 1
+            fi
+            printf '%s' "$html"
+          }
 
           # Prints the response body on success. On an HTTP error it prints
           # Plane's reason to stderr (a command substitution would swallow it)
@@ -485,14 +551,27 @@ jobs:
             echo "$label_id"
           }
 
+          # The text as GitHub shows it. "Written by" tells later runs that it is
+          # rendered; "Opened by" is followed by the text as it is, in a <pre>.
+          printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
+          if rendered=$(render_markdown "$ISSUE_BODY"); then
+            description_html=$(jq -rn -L "$RUNNER_TEMP" \
+              --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" --arg external_id "$external_id" --arg rendered "$rendered" '
+              include "plane";
+              rendered_description("<p>Written by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p>"; $rendered)')
+          else
+            description_html=$(jq -rn --arg body "$ISSUE_BODY" \
+              --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" --arg external_id "$external_id" '
+              "<p>Opened by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ($body | @html) + "</pre>"')
+          fi
+
           work_item_payload=$(jq -n \
-            --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
-            --arg author "$ISSUE_AUTHOR" --arg url "$ISSUE_URL" \
+            --arg title "$ISSUE_TITLE" --arg description "$description_html" \
             --arg external_id "$external_id" --arg state "$initial_state_id" \
             --argjson assignees "$assignee_ids" \
             '{
               name: $title[0:255],
-              description_html: ("<p>Opened by <b>" + ($author | @html) + "</b> in <a href=\"" + ($url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>" + ($body | @html) + "</pre>"),
+              description_html: $description,
               external_source: "github",
               external_id: $external_id
             } + (if $state != "" then {state: $state} else {} end)
@@ -774,6 +853,19 @@ jobs:
           plane_project_url="https://api.plane.so/api/v1/workspaces/${PLANE_WORKSPACE_SLUG}/projects/${PLANE_PROJECT_ID}"
           external_id="${GH_REPO}#${ISSUE_NUMBER}"
 
+          # GitHub's HTML of a Markdown text, as the issue shows it. Fails if GitHub
+          # does not answer, and the caller then puts the text in a <pre> as it is.
+          render_markdown() {
+            local html
+            if [ -z "${1//[[:space:]]/}" ]; then return 0; fi
+            if ! html=$(jq -n --arg text "$1" --arg context "$GH_REPO" '{text: $text, mode: "gfm", context: $context}' \
+                | gh api --method POST markdown --input - 2> /dev/null); then
+              echo "::warning::GitHub did not render the Markdown of ${external_id}: it goes to Plane as plain text." >&2
+              return 1
+            fi
+            printf '%s' "$html"
+          }
+
           # Same function as in the state job (a job cannot share a script).
           plane() {
             local body_file http_status
@@ -856,7 +948,14 @@ jobs:
               exit 0
             fi
 
-            comment_html=$(jq -r '"<p><b>" + (.user.login | @html) + "</b> commented <a href=\"" + (.html_url | @html) + "\">on GitHub</a></p><pre>" + ((.body // "") | sub("\n+$"; "") | @html) + "</pre>"' <<<"$comment")
+            printf '%s' "$PLANE_JQ_FUNCTIONS" > "${RUNNER_TEMP}/plane.jq"
+            comment_header=$(jq -r '"<p><b>" + (.user.login | @html) + "</b> commented <a href=\"" + (.html_url | @html) + "\">on GitHub</a></p>"' <<<"$comment")
+            if rendered=$(render_markdown "$(jq -r '.body // ""' <<<"$comment")"); then
+              comment_html=$(jq -rn -L "$RUNNER_TEMP" --arg header "$comment_header" --arg rendered "$rendered" \
+                'include "plane"; rendered_description($header; $rendered)')
+            else
+              comment_html=$(jq -r --arg header "$comment_header" '$header + "<pre>" + ((.body // "") | sub("\n+$"; "") | @html) + "</pre>"' <<<"$comment")
+            fi
             if [ -n "$plane_comment_id" ]; then
               plane --request PATCH --data "$(jq -n --arg html "$comment_html" '{comment_html: $html}')" \
                 "${comments_url}${plane_comment_id}/" > /dev/null
@@ -994,18 +1093,29 @@ jobs:
               last_synced_hash=$(jq -r -L "$RUNNER_TEMP" 'include "plane"; .line | referenced_plane_hash' <<<"$issue_parts")
               # Without a reference (issues synced before it existed) the text is
               # copied as always, and that copy leaves the reference.
-              if [ -n "$lost_parts" ]; then
-                echo "::warning::The description of the work item of ${external_id} has parts that a copy of the text would delete (${lost_parts}): the text is not copied to Plane."
-              elif [ -n "$last_synced_hash" ] && [ "$last_synced_hash" != "$(sha256_of_description "$work_item")" ]; then
+              # With a reference, a description that is the one last synced only
+              # has what came from GitHub, a table included, so nothing is lost.
+              if [ -n "$last_synced_hash" ] && [ "$last_synced_hash" != "$(sha256_of_description "$work_item")" ]; then
                 echo "::warning::The description of the work item of ${external_id} was edited in Plane after the last sync: the text is not copied to Plane."
+              elif [ -z "$last_synced_hash" ] && [ -n "$lost_parts" ]; then
+                echo "::warning::The description of the work item of ${external_id} has parts that a copy of the text would delete (${lost_parts}): the text is not copied to Plane."
               else
                 copies_description=true
                 # An issue created from Plane was opened by the token of a run.
-                description=$(jq -r --arg external_id "$external_id" --argjson parts "$issue_parts" '
-                  (if .user.login == "github-actions[bot]" then "<p>Created from Plane"
-                   else "<p>Opened by <b>" + (.user.login | @html) + "</b>" end)
-                  + " in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>"
-                  + ($parts.text | sub("\n+$"; "") | @html) + "</pre>"' <<<"$issue")
+                if rendered=$(render_markdown "$(jq -r '.text' <<<"$issue_parts")"); then
+                  description=$(jq -r -L "$RUNNER_TEMP" --arg external_id "$external_id" --arg rendered "$rendered" '
+                    include "plane";
+                    rendered_description(
+                      (if .user.login == "github-actions[bot]" then "<p>Created in Plane"
+                       else "<p>Written by <b>" + (.user.login | @html) + "</b>" end)
+                      + " in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p>"; $rendered)' <<<"$issue")
+                else
+                  description=$(jq -r --arg external_id "$external_id" --argjson parts "$issue_parts" '
+                    (if .user.login == "github-actions[bot]" then "<p>Created from Plane"
+                     else "<p>Opened by <b>" + (.user.login | @html) + "</b>" end)
+                    + " in <a href=\"" + (.html_url | @html) + "\">" + ($external_id | @html) + "</a></p><pre>"
+                    + ($parts.text | sub("\n+$"; "") | @html) + "</pre>"' <<<"$issue")
+                fi
                 payload=$(jq -c --arg description "$description" '. + {description_html: $description}' <<<"$payload")
               fi
             fi
