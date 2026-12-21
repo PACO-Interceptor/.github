@@ -1,0 +1,12 @@
+# Calls the reusable workflow of the organization. What it checks:
+# PACO-Interceptor/.github, docs/pr-requires-issue.md.
+name: Require an issue on every pull request
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+permissions:
+  issues: read
+  pull-requests: read
+jobs:
+  issue-reference:
+    uses: PACO-Interceptor/.github/.github/workflows/pr-requires-issue.yml@main

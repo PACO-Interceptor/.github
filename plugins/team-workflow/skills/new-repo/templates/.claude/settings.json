@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "paco-interceptor": {
+      "source": {
+        "source": "github",
+        "repo": "PACO-Interceptor/.github"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "team-workflow@paco-interceptor": true
+  }
+}

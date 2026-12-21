@@ -1,0 +1,3 @@
+# LF in the files Git runs: with CRLF (checked out on Windows) they fail with "bad interpreter".
+.githooks/* text eol=lf
+*.sh text eol=lf

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Runs the tests of the hooks and then the tests of the project: the last step of
+# pre-commit, and what init.sh runs.
+set -e
+cd "$(git rev-parse --show-toplevel)"
+
+report_missing_test_command() {
+    echo "run-tests: the test command of this project is not filled in: write it in" >&2
+    echo "run_project_tests of .githooks/run-tests." >&2
+    return 1
+}
+
+# The command or commands that run the tests of this project, one per line.
+run_project_tests() {
+    report_missing_test_command
+}
+
+# -B: no __pycache__ left in a repository that may not ignore it.
+python3 -B -m unittest discover -s tests -p 'test_git_hooks.py'
+run_project_tests

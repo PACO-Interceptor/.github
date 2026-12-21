@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Before each commit, on this computer: gitleaks (no secrets in the commit), only documentation
+# straight to main, and the tests.
+# Turned on once per clone:     bash init.sh
+# Skipped once, only if needed: git commit --no-verify
+# It checks the working tree, not only what is staged.
+set -e
+cd "$(git rev-parse --show-toplevel)"
+bash .githooks/scan-staged-secrets
+bash .githooks/check-commit-on-main
+bash .githooks/run-tests

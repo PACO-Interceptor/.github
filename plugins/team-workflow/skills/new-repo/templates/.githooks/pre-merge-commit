@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Git runs this, not pre-commit, before the commit of a merge without conflicts: the same secret check.
+exec bash "$(dirname "${BASH_SOURCE[0]}")/scan-staged-secrets"
