@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Blocks (exit 1) a commit on main that touches anything but documentation: code changes, and
+# also the team's rules and decisions, reach main through a pull request. Merges are not checked, so
+# that a `git pull` of what has already been reviewed is never blocked.
+set -e
+
+PROTECTED_BRANCH="main"
+# What may be committed straight to main: README.md and docs/, except the decisions.
+README_FILE="README.md"
+DOCUMENTATION_FOLDER="docs/"
+DECISIONS_FOLDER="docs/adr/"
+DECISIONS_INDEX="docs/DECISIONS.md"
+
+# A detached HEAD has no branch name
+branch=$(git symbolic-ref --short -q HEAD || true)
+if [ "$branch" != "$PROTECTED_BRANCH" ] || git rev-parse -q --verify MERGE_HEAD > /dev/null; then
+    exit 0
+fi
+
+# Without rename detection a rename lists both paths: the one it removes and the one it adds
+staged_paths=$(git -c core.quotePath=false diff --cached --name-only --no-renames)
+blocked_paths=()
+while IFS= read -r path; do
+    case $path in
+        "$DECISIONS_FOLDER"* | "$DECISIONS_INDEX") blocked_paths+=("$path") ;;
+        "$README_FILE" | "$DOCUMENTATION_FOLDER"* | "") ;;
+        *) blocked_paths+=("$path") ;;
+    esac
+done <<< "$staged_paths"
+
+if [ "${#blocked_paths[@]}" -gt 0 ]; then
+    echo "pre-commit: these files do not go straight to $PROTECTED_BRANCH; commit them on a branch and open a pull request:" >&2
+    printf '  %s\n' "${blocked_paths[@]}" >&2
+    exit 1
+fi

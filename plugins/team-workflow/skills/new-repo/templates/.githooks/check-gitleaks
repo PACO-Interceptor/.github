@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Fails, saying why on stderr, when gitleaks is missing or too old to check the commits.
+# The only place that names the minimum version.
+
+# The first version with the `gitleaks git` command, which the hooks run.
+MINIMUM_GITLEAKS_VERSION="8.19.0"
+
+explain_and_fail() {
+    echo "$1" >&2
+    echo "The hooks need gitleaks $MINIMUM_GITLEAKS_VERSION or newer: 8.19 is the first version with 'gitleaks git'." >&2
+    echo "The apt package of Ubuntu 24.04 is 8.16, which has no 'gitleaks git': with it everything looks like a possible secret." >&2
+    echo "Install it: on Windows, winget install Gitleaks.Gitleaks; on Linux, the binary of https://github.com/gitleaks/gitleaks/releases; on macOS, brew install gitleaks." >&2
+    exit 1
+}
+
+if ! command -v gitleaks > /dev/null; then
+    explain_and_fail "gitleaks is missing, so secrets cannot be checked."
+fi
+
+version=$(gitleaks version 2> /dev/null | head -n 1 | tr -d '\r')
+version=${version#v}
+version_pattern='^[0-9]+\.[0-9]+\.[0-9]+$'
+if [[ ! $version =~ $version_pattern ]]; then
+    explain_and_fail "gitleaks does not say its version number (it says '$version')."
+fi
+oldest=$(printf '%s\n%s\n' "$MINIMUM_GITLEAKS_VERSION" "$version" | sort -V | head -n 1)
+if [ "$oldest" != "$MINIMUM_GITLEAKS_VERSION" ]; then
+    explain_and_fail "gitleaks $version is too old."
+fi

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Git runs this after a `git merge` or `git pull`: it scans with gitleaks what has just arrived
+# (ORIG_HEAD..HEAD). A fast-forward creates no commit, so neither pre-commit nor pre-merge-commit
+# runs, and a merge commit made on GitHub never went through the local hooks.
+#
+# A post-merge cannot undo the merge, so it never fails: it warns on stderr and exits with 0.
+
+# Its own exit code for "there are secrets": the default one (1) is also that of a failure of gitleaks.
+EXIT_SECRET_FOUND=2
+COLOUR_SETTINGS_ADDED=2
+
+# Runs a command with Git's colours off: with colour codes in the diff gitleaks no longer sees the
+# secret. It adds to GIT_CONFIG_COUNT in case it was already set.
+run_without_git_colour() {
+    local first_entry=${GIT_CONFIG_COUNT:-0}
+    local second_entry=$((first_entry + 1))
+    env GIT_CONFIG_COUNT=$((first_entry + COLOUR_SETTINGS_ADDED)) \
+        "GIT_CONFIG_KEY_$first_entry=color.ui" \
+        "GIT_CONFIG_VALUE_$first_entry=never" \
+        "GIT_CONFIG_KEY_$second_entry=color.diff" \
+        "GIT_CONFIG_VALUE_$second_entry=never" \
+        "$@"
+}
+
+scan_what_arrived() {
+    # Without ORIG_HEAD gitleaks does not fail on the invalid range: it says "no leaks found".
+    if ! git rev-parse -q --verify ORIG_HEAD > /dev/null; then
+        echo "post-merge: there is no ORIG_HEAD, so what arrived is not scanned." >&2
+        return 0
+    fi
+
+    if ! bash "$(dirname "${BASH_SOURCE[0]}")/check-gitleaks"; then
+        echo "post-merge: warning: what has just arrived has not been scanned for secrets." >&2
+        return 0
+    fi
+
+    # --diff-merges=first-parent: `git log -p` shows no diff for merge commits, and a secret written
+    # while solving a conflict (GitHub's editor) is only in that diff. It needs git 2.31: with an older
+    # one gitleaks prints the error of `git log` but still exits with 0, so it is checked first.
+    if ! git log -1 --diff-merges=first-parent > /dev/null 2>&1; then
+        echo "post-merge: warning: this git does not know --diff-merges (2.31 or newer), so what arrived has not been scanned." >&2
+        return 0
+    fi
+
+    # The output is captured so that nothing is printed when there is nothing to report.
+    local gitleaks_output gitleaks_exit_code
+    gitleaks_output=$(run_without_git_colour gitleaks git --log-opts="--diff-merges=first-parent ORIG_HEAD..HEAD" \
+        --redact --no-banner --no-color --verbose --exit-code "$EXIT_SECRET_FOUND" 2>&1)
+    gitleaks_exit_code=$?
+    if [ "$gitleaks_exit_code" -eq "$EXIT_SECRET_FOUND" ]; then
+        echo "$gitleaks_output" >&2
+        echo "WARNING: a secret in what has just arrived. Do not push it, and tell whoever wrote it to change the key." >&2
+        echo "If bringing it was a mistake, go back with: git reset --hard ORIG_HEAD" >&2
+    elif [ "$gitleaks_exit_code" -ne 0 ] || [[ "$gitleaks_output" == *"ERR [git]"* ]] || [[ "$gitleaks_output" == *"stderr is not empty"* ]]; then
+        echo "$gitleaks_output" >&2
+        echo "post-merge: warning: gitleaks failed to scan what arrived; it is not known whether it has secrets." >&2
+    fi
+}
+
+scan_what_arrived
+exit 0
