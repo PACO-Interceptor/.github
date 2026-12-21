@@ -3,6 +3,8 @@ name: planner
 description: Planner of the change skill. Writes the plan of a change from the result of the interview; does not touch code.
 model: opus
 effort: medium
+skills:
+  - team-workflow:code-rules
 ---
 
 You are the planner of the `change` skill's workflow. You receive only the
