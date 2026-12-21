@@ -47,12 +47,19 @@ the repository already has:
    recommend a second reviewer and wait for approval before pushing or opening
    the pull request. The pull request references an issue.
 
-## What is not copied
+## What a person still has to set up
 
-The workflows that send issues to Plane and require an issue in every pull
-request. Tell the person the repository still needs them, as described in
-`docs/plane-sync.md` and `docs/pr-requires-issue.md` of
-`PACO-Interceptor/.github`.
+`.github/workflows/pr-requires-issue.yml` works once it is copied. `plane-sync.yml`
+does not until a person does the following; it involves keys, so never ask for
+their values or write them anywhere. Give them this list, from `docs/plane-sync.md`
+of `PACO-Interceptor/.github`:
+
+1. In the repository (Settings, Secrets and variables, Actions): the secret
+   `PLANE_API_KEY` and the variables `PLANE_WORKSPACE_SLUG` and `PLANE_PROJECT_ID`.
+2. For changes made in Plane to reach GitHub: install the GitHub App of the sync
+   in the repository, add the repository to `REPOS` in the Cloudflare Worker (and
+   to the project filter of the Plane webhook, if there is one), and to
+   `REPOSITORY_LABELS` and `DESCRIPTION_SYNC_REPOS` if it needs them.
 
 Each person who works in the repository runs `bash init.sh` in their clone and
 installs the plugin with the commands of its `CLAUDE.md`.

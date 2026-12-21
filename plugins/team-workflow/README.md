@@ -8,7 +8,8 @@ plugin:
   (except documentation that the repository sends straight to the main branch),
   `bash init.sh` passing and the approval of a person;
 - the `/team-workflow:new-repo` skill: gives a repository the team's `CLAUDE.md`,
-  Git hooks, `init.sh` and plugin settings, from the templates in
+  Git hooks, `init.sh`, plugin settings and the workflows for Plane and for the
+  issue of every pull request, from the templates in
   `skills/new-repo/templates/`. In this repository, `bash init.sh` checks that
   they work;
 - the agents `team-workflow:planner`, `team-workflow:executor` and

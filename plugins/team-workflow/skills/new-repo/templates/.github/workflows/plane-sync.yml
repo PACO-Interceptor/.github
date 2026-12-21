@@ -1,0 +1,42 @@
+# Calls the reusable workflow of the organization. What it does and the secret
+# and variables it needs: PACO-Interceptor/.github, docs/plane-sync.md.
+name: Sync issues with Plane
+on:
+  workflow_dispatch:
+    inputs:
+      work_item_id:
+        description: Id of the Plane work item that was moved
+        type: string
+        required: true
+      issue_number:
+        description: Number of the issue of that work item
+        type: string
+        required: true
+      plane_user_id:
+        description: Id of the Plane user who moved it
+        type: string
+        required: false
+      previous_values:
+        description: What changed in the work item besides its state, as JSON
+        type: string
+        required: false
+  issues:
+    types: [opened, edited, closed, reopened, assigned, unassigned, labeled, unlabeled, field_added, field_removed]
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request:
+    types: [opened, edited, reopened, closed, ready_for_review, converted_to_draft, review_requested, review_request_removed]
+  pull_request_review:
+    types: [submitted, dismissed]
+permissions:
+  issues: write
+  pull-requests: read
+jobs:
+  plane:
+    uses: PACO-Interceptor/.github/.github/workflows/plane-sync.yml@main
+    with:
+      work_item_id: ${{ inputs.work_item_id }}
+      issue_number: ${{ inputs.issue_number }}
+      plane_user_id: ${{ inputs.plane_user_id }}
+      previous_values: ${{ inputs.previous_values }}
+    secrets: inherit
