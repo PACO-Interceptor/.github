@@ -29,16 +29,44 @@ adds of its own.
   `.git/config`, the hooks, agents or settings in `.claude/`, or the `hooks/`
   of a plugin.
 - **Skipping the Git hooks**: blocks shell commands with `--no-verify`,
-  `git commit -n` or `core.hooksPath`. `bash init.sh` is allowed.
+  `git commit -n` or `core.hooksPath`, and those that would turn off or hide
+  from the review before a push (see below): `CLAUDECODE`,
+  `team.reviewBeforePush` (except the command that turns it on, alone on its
+  line) and `remove-section` or `rename-section` of `team`. `bash init.sh` is
+  allowed.
 
 They watch for slips, not sabotage. The first two only see the edit tools, not a
 file written by a shell command; the third searches for words, so it also blocks
-a command that only mentions them.
+a command that only mentions them, and does not catch one that empties the whole
+environment.
 
 A guard that cannot run blocks what it watches. If everything gets blocked, turn
 the plugin off from your own terminal
 (`claude plugin disable team-workflow@paco-interceptor --scope local`, which
 only affects your clone) and report it.
+
+## Review before a push (optional)
+
+The repositories made from the templates carry a `pre-push` hook that is off
+until a person turns it on in their clone:
+
+```bash
+git config team.reviewBeforePush true
+```
+
+Turn it off with `git config --unset team.reviewBeforePush`.
+
+- It only reviews the pushes that the agent runs; a push by hand goes through.
+- It sends the commits and the diff to `claude -p` with Opus and no tools, so it
+  uses your quota and can take some minutes. The reviewer sees nothing else of
+  the repository.
+- The push goes through only if the answer starts with a line that is exactly
+  `PASS`. A `FAIL`, any other answer, an error of the reviewer or of git, or a
+  missing `claude` block it.
+- A push above the size limit of the hook is blocked, not summarised: push it in
+  parts. What a new branch adds is counted from the `main` branch of the remote.
+- It does not look for secrets (the `gitleaks` hooks do that) and has no time
+  limit of its own.
 
 ## Requirements
 

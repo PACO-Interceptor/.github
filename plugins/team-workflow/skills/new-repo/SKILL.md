@@ -41,6 +41,9 @@ the repository already has:
    `.githooks/run-tests` replace the line `report_missing_test_command` inside
    `run_project_tests` with the test command, one command per line.
 5. Run `bash init.sh` until it passes. It also turns on the hooks of this clone.
+   The copied `.githooks/pre-push`, a review of what the agent pushes, stays off:
+   each person decides whether to turn it on in their clone (see "Review before a
+   push" in the plugin's `README.md`). Tell them; do not turn it on for them.
 6. Check with `git status` that no file was left out (an ignore rule may hide
    `.claude/`), then commit on the branch. If the project uses `.claude/` for
    local files too, version only `.claude/settings.json`.

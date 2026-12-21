@@ -20,4 +20,7 @@ for guard_test in tests/test_guard_*.sh; do
     bash "$guard_test"
 done
 
+echo "Running the test of the optional review before a push of the templates."
+bash tests/test_pre_push_review.sh
+
 echo "The tests pass."
