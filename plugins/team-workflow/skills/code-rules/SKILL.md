@@ -33,6 +33,9 @@ The project's own rules win where they differ.
 
 ## Rules for tests
 
+A subagent cannot ask the person: where these rules say to ask, stop and return
+the question.
+
 - Add a new test only when it is worth running every time the repository is
   started: it protects behaviour that can break. Do not write tests to check
   that a change was made; a minor change (rename, move, a text, a value, trivial
