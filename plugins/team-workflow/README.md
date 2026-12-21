@@ -7,6 +7,10 @@ plugin:
   between doing it directly or with the three roles, a branch of its own
   (except documentation that the repository sends straight to the main branch),
   `bash init.sh` passing and the approval of a person;
+- the `/team-workflow:new-repo` skill: gives a repository the team's `CLAUDE.md`,
+  Git hooks, `init.sh` and plugin settings, from the templates in
+  `skills/new-repo/templates/`. In this repository, `bash init.sh` checks that
+  they work;
 - the agents `team-workflow:planner`, `team-workflow:executor` and
   `team-workflow:reviewer`, each with its model and effort fixed.
 
