@@ -18,6 +18,10 @@ decide.
 
 ## 1. Interview
 
+If a plan already agreed with the person exists (on the issue or given to you),
+do not interview them again or launch a planner: ask only about the gaps, and
+continue with that plan.
+
 Run the interview and the size decision in the main session, never in a
 subagent: a subagent cannot ask the person and would invent the answers.
 
@@ -37,7 +41,8 @@ subagent: a subagent cannot ask the person and would invent the answers.
 
 After the interview, propose in ONE sentence either "direct" or "full flow"
 and why, saying in it whether the change deserves a new or changed test (see
-the rules for tests of `code-rules`). The person confirms or overrides. Do not use numeric
+the rules for tests of `code-rules`). The person confirms or overrides; if they ask for
+one of the two (for example to try the agents), follow it. Do not use numeric
 thresholds (lines, files); judge the risk and the number of open decisions.
 
 ## 3. Direct path
@@ -60,7 +65,11 @@ thresholds (lines, files); judge the risk and the number of open decisions.
 
 The plan lives in a comment on the GitHub issue of the task. If there is no
 issue, ask for it to be created before planning (every pull request of the team
-has one).
+has one). The main session creates the branch of the change before launching
+the executor, and names it in the executor's prompt.
+
+Publishing on GitHub needs the person's yes: show the text of the plan, or of
+the issue of a finding, before posting it.
 
 1. Planner: writes the plan with the files to touch, the change in each, the
    expected effect, acceptance criteria as commands, what is out of scope and
@@ -71,7 +80,8 @@ has one).
    changed, deleted, disabled or weakened, with what changes and why. If a step
    produces a deliverable that is not code, the plan says how it will be checked
    once generated. The planner writes the plan to a temporary file outside the
-   repository, and the main session publishes it on the issue with
+   repository, and the main session, once the person agrees, publishes it on the
+   issue with
    `gh issue comment <n> --body-file <plan file>`. The comment may be public, so
    it carries no secrets and no personal data.
 2. Executor: one executor per feature, not per step. It reads the plan from the
@@ -111,12 +121,24 @@ has one).
    the reviewer's verdict with its open findings.
    Reading every diff does not scale with the volume agents produce, so the code
    of the commits is shown only for sensitive changes: secrets or `.env`;
-   permissions, hooks and configuration; new dependencies or version changes;
+   permissions, hooks and configuration (agent and skill
+   definitions and the workflow rules of `CLAUDE.md` included); new dependencies or version changes;
    deletions, renames and data migrations; and any existing test deleted,
    disabled, weakened or given a different expected result. For a sensitive
    change, also recommend that a second person reviews it. In a project with CI,
    the approval may happen on the open pull request instead. Nothing is merged
    without human approval.
+
+If an agent dies on an API error (for example a safeguard of the model), check
+what it left done (commits, files) and launch it once more the same way. If it
+fails again, tell the person and ask whether to use another model or do the step
+in the main session.
+
+A change asked for after PASS that only moves or rewraps text, without changing
+behaviour or meaning, is made by the main session, which runs `bash init.sh` and
+says in the approval sheet that it was not reviewed. Anything else goes back to
+the executor and the reviewer. The sheet also says where the result departs from
+the published plan.
 
 Resuming an agent can fail (for example "No transcript found for agent ID"
 after a long wait). Never depend on it: write every prompt so that a fresh
@@ -167,7 +189,8 @@ themselves; on the direct path, load it before writing anything.
 - "Done" means the tests pass, not that an agent says so.
 - Never skip the interview because the change looks small: the size is decided
   in step 2, with the person.
-- Never lose an open finding: before asking for approval, the main session
-  records every one that was not fixed (from the reviewer or the executor) in
-  the project's pending list (its issues), saying where it comes from. A fixed
-  one is removed from that list.
+- Never lose an open finding: the approval sheet lists every one that was not
+  fixed (from the reviewer or the executor), and the main session asks to record
+  them in the project's pending list (its issues), saying where they come from.
+  If the person says no, they go in the pull request description. A fixed one is
+  removed from that list.

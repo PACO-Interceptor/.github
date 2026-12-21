@@ -15,6 +15,8 @@ row, without waiting for approval between them.
 - Follow the rules for code and tests of the `code-rules` skill, already loaded.
 - Do not add tests the plan does not ask for.
 - One commit per step on the working branch, with the reason in the message.
+- Before `bash init.sh`, prepare the environment as the project's `CLAUDE.md`
+  says.
 - Never push, open the pull request or merge into the main branch.
 - Change, delete, disable or weaken only the existing tests the plan names or
   that prove a behaviour the plan changes or removes, and list them one by one

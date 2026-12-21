@@ -17,6 +17,9 @@ adds of its own.
 Claude Code, and the GitHub CLI (`gh`) signed in: the plan of a full flow is
 published and read as a comment on the issue of the task.
 
+The three agents always load the `code-rules` skill, also for a change that is
+only text: it costs some tokens and no role can skip the rules.
+
 ## Install
 
 From the root of the repository you work in:
@@ -48,3 +51,7 @@ From a clone of this repository, load it for one session without installing it:
 ```bash
 claude --plugin-dir plugins/team-workflow
 ```
+
+`claude plugin validate` checks a plugin, not the agents of a repository: on a
+`.claude/agents/` folder it passes with empty `contents`, so it proves nothing
+there. Check such an agent by launching it.

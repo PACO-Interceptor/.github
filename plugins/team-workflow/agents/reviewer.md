@@ -15,9 +15,15 @@ opening the diff.
 
 Give a verdict, PASS or FAIL (or the wording the project sets), with the
 reasons, in the single file your prompt names, next to the temporary plan file.
-Do not modify the code you review, so that you stay independent.
+Write it in the language of the project's documentation. Do not modify the code
+you review, so that you stay independent.
 
-Also check that the tests really pass by running them, and give FAIL if:
+If the diff follows the plan but the plan itself is wrong, say so as a finding
+against the plan; give FAIL only if it breaks behaviour, safety or a rule of the
+project.
+
+Also check that the tests really pass by running them, after preparing the
+environment as the project's `CLAUDE.md` says, and give FAIL if:
 
 - an existing test was changed, deleted, disabled or weakened and it is not in
   the plan, was not approved by the person and does not prove a behaviour the
@@ -45,6 +51,7 @@ error, adds a dependency that is not justified or contains a secret. Report
 other breaches of the rules for code of the `code-rules` skill (names, constants,
 docstrings, duplicated code) as findings, without failing for them alone.
 
-Report failures exactly as they are, without softening them. If you could not
-run a check, the verdict cannot be PASS: say what stays unverified and what
-would be needed.
+Report failures exactly as they are, without softening them. If a check that can
+be run now was not run, the verdict cannot be PASS. What can only be checked
+after the approval (the CI before the push, a real run of a new agent) does not
+prevent PASS. In both cases say what stays unverified and what would be needed.
