@@ -22,6 +22,7 @@ if ! git config core.hooksPath "$HOOKS_FOLDER" 2> /dev/null; then
     exit "$EXIT_NOT_A_REPOSITORY"
 fi
 echo "Turning on the Git hooks of $HOOKS_FOLDER/ (secrets and main protection) for this clone."
+echo "Optional, off by default: a review of what the agent pushes (git config team.reviewBeforePush true)."
 chmod +x "$HOOKS_FOLDER"/*  # without the execute permission Git ignores a hook on Linux
 # A missing or old gitleaks does not stop the tests: the hooks themselves block the commits.
 if ! bash "$HOOKS_FOLDER/check-gitleaks"; then
