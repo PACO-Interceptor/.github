@@ -87,4 +87,14 @@ echo "More documentation." >> README.md
 git add README.md
 git commit -q -m "Documentation" > "$output" 2>&1 || fail "a commit of documentation on main is blocked"
 
+# A made-up token with the shape of a GitHub one, put together here so that this file
+# does not hold anything a secret scanner would stop.
+git switch -q -c feature/secret
+printf 'token = "ghp_%s"\n' "x7Kq2Lm9Rt4Vb8Nz1Pc6Hd3Wf5Js0Ga2Ye7U" | cut -c1-49 > src/settings.txt
+git add src/settings.txt
+if git commit -q -m "Secret" > "$output" 2>&1; then
+    fail "a commit with a secret goes in"
+fi
+grep -qi "leaks found" "$output" || fail "the commit with a secret was blocked for another reason"
+
 echo "The templates of the new-repo skill work."
