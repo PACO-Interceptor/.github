@@ -4,7 +4,8 @@ The change workflow of the PACO-Interceptor repositories, as a Claude Code
 plugin:
 
 - the `/team-workflow:change` skill: interview before changing anything, choice
-  between doing it directly or with the three roles, a branch of its own,
+  between doing it directly or with the three roles, a branch of its own
+  (except documentation that the repository sends straight to the main branch),
   `bash init.sh` passing and the approval of a person;
 - the agents `team-workflow:planner`, `team-workflow:executor` and
   `team-workflow:reviewer`, each with its model and effort fixed.

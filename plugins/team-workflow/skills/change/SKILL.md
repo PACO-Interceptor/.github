@@ -13,7 +13,10 @@ agent proposes the workflow and the person confirms it.
 
 Whichever path is taken, two things are mandatory: the change is made on its own
 branch, never on the main branch, and `bash init.sh` passes before approval is
-asked for. If the repository has no `init.sh`, tell the person and let them
+asked for. One exception to the branch: documentation that the repository's
+rules send straight to the main branch is committed there, with no pull
+request; `bash init.sh` and the approval of a person still come before the
+push. If the repository has no `init.sh`, tell the person and let them
 decide.
 
 ## 1. Interview
@@ -48,7 +51,8 @@ decisions.
 
 ## 3. Direct path
 
-1. Create the branch for the change.
+1. Create the branch for the change (not for documentation that goes straight
+   to the main branch).
 2. If the rules for tests call for a new or changed test, write it first
    and see it fail (a bug always gets one that reproduces it). Otherwise say why
    there is none.
@@ -60,7 +64,8 @@ decisions.
    placeholder is left. Say in the approval how it was checked, and what could
    not be checked.
 6. Get human approval, as in step 6 of the full flow, before the pull request is
-   opened.
+   opened, or before the push for documentation that goes straight to the main
+   branch.
 
 ## 4. Full flow
 
