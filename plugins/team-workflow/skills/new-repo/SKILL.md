@@ -35,7 +35,8 @@ the repository already has:
    what would change and propose how to merge the two (a `CLAUDE.md`, a
    `.gitattributes` or a `.claude/settings.json` usually keep their own content
    and add ours). Ask too if the repository already has Git hooks or sets
-   `core.hooksPath`: the setup replaces them.
+   `core.hooksPath`: the setup replaces them. Look for it by reading
+   `.git/config`: the plugin's guard blocks a command that names it.
 4. Fill in the two gaps: `{{PROJECT_NAME}}` in `CLAUDE.md`, and in
    `.githooks/run-tests` replace the line `report_missing_test_command` inside
    `run_project_tests` with the test command, one command per line.
