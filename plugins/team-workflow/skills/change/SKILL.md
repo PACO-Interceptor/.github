@@ -5,7 +5,8 @@ description: Use BEFORE any change to files or code, including small ones, to in
 
 # Change
 
-Interview adapted from the grilling skill by Matt Pocock (MIT license).
+Interview adapted from the grilling skill by Matt Pocock (MIT license, see
+`LICENSE-grilling`).
 
 Every change to files goes through this skill. It has no size threshold: the
 agent proposes the workflow and the person confirms it.
