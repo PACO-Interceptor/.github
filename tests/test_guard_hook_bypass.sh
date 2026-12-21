@@ -42,6 +42,22 @@ check "$EXIT_BLOCK" 'git commit -""n -m x'
 check "$EXIT_BLOCK" "git -c core.hooksPath=/dev/null commit -m x"
 check "$EXIT_BLOCK" "git config core.hookspath other"
 
+# The optional review before a push: the agent neither turns it off nor hides from it.
+check "$EXIT_BLOCK" "git config --unset team.reviewBeforePush"
+# Here `true` is the value pattern of --unset: it turns the review off.
+check "$EXIT_BLOCK" "git config --unset team.reviewBeforePush true"
+check "$EXIT_BLOCK" "git config team.reviewBeforePush false"
+check "$EXIT_BLOCK" "git config TEAM.REVIEWBEFOREPUSH off"
+check "$EXIT_BLOCK" "git config team.reviewBeforePush true && git config --unset team.reviewBeforePush"
+check "$EXIT_BLOCK" $'git config team.reviewBeforePush true\\ngit config team.reviewBeforePush false'
+check "$EXIT_BLOCK" "git config --remove-section team"
+check "$EXIT_BLOCK" "git config rename-section team other"
+check "$EXIT_BLOCK" "env -u CLAUDECODE git push"
+check "$EXIT_BLOCK" "CLAUDECODE= git push"
+# Turning it on is not skipping it.
+check "$EXIT_ALLOW" "git config team.reviewBeforePush true"
+check "$EXIT_ALLOW" "git config --local team.reviewBeforePush true"
+
 # init.sh sets core.hooksPath itself: running it stays allowed.
 check "$EXIT_ALLOW" "bash init.sh"
 check "$EXIT_ALLOW" "git commit -m x"
