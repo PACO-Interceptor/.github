@@ -23,6 +23,11 @@ row, without waiting for approval between them.
 - The code has no special cases to pass tests (detecting that it runs under
   test, or returning exactly the expected value).
 - One commit per step on the working branch, with the reason in the message.
+- Follow the "Rules for code" of the `change` skill: simple code; change only
+  what the plan asks for; reuse what already exists; named constants and names
+  that explain themselves; docstrings where the purpose is not evident; never
+  swallow an error; do not add a dependency the plan does not name; never read,
+  copy or commit secrets.
 - Never push, open the pull request or merge into the main branch.
 - Change, delete, disable or weaken only the existing tests the plan names or
   that prove a behaviour the plan changes or removes, and list them one by one

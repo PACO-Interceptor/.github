@@ -31,3 +31,6 @@ plan fixes the code, with no special cases to pass tests.
 Keep the plan as short as it can be: every executor rereads it in full. Do not
 modify code, tests or documentation; if a decision is missing, return it as a
 question instead of inventing it.
+
+Split the work into small vertical steps: each one leaves something that works
+and can be tried. Look for existing code to reuse before planning new code.

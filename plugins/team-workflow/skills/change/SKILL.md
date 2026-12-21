@@ -167,6 +167,32 @@ fixes them, and a `model` passed in the call would override it.
   the project's pending list (its issues), saying where it comes from. A fixed
   one is removed from that list.
 
+### Rules for code
+
+The project's own rules win where they differ.
+
+- Keep it simple: the simplest structure that meets the goal. Care about scaling
+  only when it does not make the solution much more complex.
+- Change only what the task asks for. Do not improve nearby code on the way;
+  mention dead code that is not yours without deleting it, and remove only what
+  your own change leaves unused.
+- Before writing a function or utility, look for one that already exists.
+- Every value with a meaning is a named constant.
+- Names say what the thing holds or does (no `p`, `a` or `tmp`).
+- Modules, classes and functions whose purpose is not evident have a docstring:
+  what it does, what it receives and what it returns.
+- Comments and commit messages say why, not what the code already says.
+- Do not catch an error only to make it disappear: retry, use a real default
+  value, or add context and raise it again.
+- Before adding a dependency, check that it exists in the official registry, who
+  maintains it, that other projects use it and that its licence is suitable.
+  Agents invent package names that attackers register with malicious code.
+- Do not read, copy or commit secrets (`.env` files, keys, tokens). If one has
+  been exposed, tell the person so that it gets changed.
+- Work in small vertical steps: each one crosses all the layers it needs and
+  leaves something that works and can be tried, with one commit per step.
+- Explain the design before writing the code.
+
 ### Rules for tests
 
 - Add a new test only when it is worth running every time the repository is
