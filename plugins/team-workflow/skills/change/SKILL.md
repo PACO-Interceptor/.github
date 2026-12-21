@@ -39,11 +39,12 @@ subagent: a subagent cannot ask the person and would invent the answers.
 
 ## 2. Size the flow
 
-After the interview, propose in ONE sentence either "direct" or "full flow"
-and why, saying in it whether the change deserves a new or changed test (see
-the rules for tests of `code-rules`). The person confirms or overrides; if they ask for
-one of the two (for example to try the agents), follow it. Do not use numeric
-thresholds (lines, files); judge the risk and the number of open decisions.
+After the interview, propose in ONE sentence either "direct" or "full flow" and
+why, saying in it whether the change deserves a new or changed test (see the
+rules for tests of `code-rules`). The person confirms or overrides; if they ask
+for one of the two (for example to try the agents), follow it. Do not use
+numeric thresholds (lines, files); judge the risk and the number of open
+decisions.
 
 ## 3. Direct path
 
@@ -81,9 +82,8 @@ the issue of a finding, before posting it.
    produces a deliverable that is not code, the plan says how it will be checked
    once generated. The planner writes the plan to a temporary file outside the
    repository, and the main session, once the person agrees, publishes it on the
-   issue with
-   `gh issue comment <n> --body-file <plan file>`. The comment may be public, so
-   it carries no secrets and no personal data.
+   issue with `gh issue comment <n> --body-file <plan file>`. The comment may be
+   public, so it carries no secrets and no personal data.
 2. Executor: one executor per feature, not per step. It reads the plan from the
    issue (`gh issue view <n> --comments`) and applies ONLY the plan, all its
    steps in a row, tests first where a step has them, with one commit per step
