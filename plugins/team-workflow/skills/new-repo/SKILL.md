@@ -50,7 +50,8 @@ the repository already has:
 ## What a person still has to set up
 
 `.github/workflows/pr-requires-issue.yml` works once it is copied. `plane-sync.yml`
-does not until a person does the following; it involves keys, so never ask for
+does not until a person does the following (until then its runs fail with
+`Secret PLANE_API_KEY is required`, so say so); it involves keys, so never ask for
 their values or write them anywhere. Give them this list, from `docs/plane-sync.md`
 of `PACO-Interceptor/.github`:
 
