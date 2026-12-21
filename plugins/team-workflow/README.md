@@ -37,14 +37,17 @@ a command that only mentions them.
 
 A guard that cannot run blocks what it watches. If everything gets blocked, turn
 the plugin off from your own terminal
-(`claude plugin disable team-workflow@paco-interceptor --scope project`) and
-report it.
+(`claude plugin disable team-workflow@paco-interceptor --scope local`, which
+only affects your clone) and report it.
 
 ## Requirements
 
 Claude Code 2.1.295 or newer (older versions let the action through when a guard
-fails), `bash` and `python3` (on Windows, those of Git Bash), and the GitHub CLI (`gh`) signed in: the plan of a full flow is
-published and read as a comment on the issue of the task.
+fails), `bash` (Git Bash on Windows), `python3` or `python`, and the GitHub CLI
+(`gh`) signed in: the plan of a full flow is published and read as a comment on
+the issue of the task. Without Python the guard of hooks and settings asks at
+every edit, and the one against skipping the Git hooks also blocks on words
+outside the command.
 
 The three agents always load the `code-rules` skill, also for a change that is
 only text: it costs some tokens and no role can skip the rules.
