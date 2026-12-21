@@ -15,6 +15,10 @@ row, without waiting for approval between them.
 - Follow the rules for code and tests of the `code-rules` skill, already loaded.
 - Do not add tests the plan does not ask for.
 - One commit per step on the working branch, with the reason in the message.
+  If the commit names an AI co-author, it names the model you run on, not the
+  one of the main session.
+- For each test you saw fail before its code, give the command and its output in
+  your final summary.
 - Before `bash init.sh`, prepare the environment as the project's `CLAUDE.md`
   says.
 - Never push, open the pull request or merge into the main branch.

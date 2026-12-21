@@ -86,9 +86,12 @@ the issue of a finding, before posting it.
    changed, deleted, disabled or weakened, with what changes and why. If a step
    produces a deliverable that is not code, the plan says how it will be checked
    once generated. The planner writes the plan to a temporary file outside the
-   repository, and the main session, once the person agrees, publishes it on the
-   issue with `gh issue comment <n> --body-file <plan file>`. The comment may be
-   public, so it carries no secrets and no personal data.
+   repository. The main session shows it to the person and, once they agree,
+   publishes it on the issue with `gh issue comment <n> --body-file <plan file>`.
+   The comment may be public, so it carries no secrets and no personal data. If
+   it cannot be published (no access to GitHub), their yes is still needed: give
+   the executor and the reviewer the path of the plan file in place of the issue
+   and say so in the approval sheet.
 2. Executor: one executor per feature, not per step. It reads the plan from the
    issue (`gh issue view <n> --comments`) and applies ONLY the plan, all its
    steps in a row, tests first where a step has them, with one commit per step
@@ -99,7 +102,8 @@ the issue of a finding, before posting it.
    only the step in progress; do not repeat earlier ones unless the step touches
    that logic. After generating a deliverable that is not code, it reopens the
    file and runs the checks the plan names, and lists the result in its summary,
-   or what it could not check.
+   or what it could not check. The summary also gives the command and output of
+   each test seen failing before its code.
 3. The executor stops anyway, and returns the question, when: a design decision
    is missing; a test fails for no clear reason; a step changes something the
    person did not expect; an existing test would have to be changed, deleted,
@@ -109,7 +113,8 @@ the issue of a finding, before posting it.
    the executor followed by a new review). If the review after the third fix
    still ends in FAIL, the main session stops, tells the person the reasons that
    are still open and lets them decide; it does not relaunch again.
-4. Reviewer: has a clean context, reads the plan from the issue, compares the
+4. Reviewer: has a clean context, reads the plan from the issue, gets the
+   executor's summary in its prompt as the main session received it, compares the
    diff with it and gives a verdict, PASS or FAIL, with the reasons. It gives
    FAIL if any rule for tests is broken, if important behaviour changed
    with no test covering it, or if an existing test was changed without the
