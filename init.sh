@@ -15,4 +15,9 @@ node --test plane-webhook/*.test.mjs
 echo "Running the test of the templates for new repositories (needs gitleaks)."
 bash tests/test_new_repo_templates.sh
 
+echo "Running the tests of the guards of the team-workflow plugin."
+for guard_test in tests/test_guard_*.sh; do
+    bash "$guard_test"
+done
+
 echo "The tests pass."
