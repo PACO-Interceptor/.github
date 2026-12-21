@@ -1,0 +1,14 @@
+{
+  "name": "paco-interceptor",
+  "description": "Claude Code plugins shared by the PACO-Interceptor repositories.",
+  "owner": {
+    "name": "PACO-Interceptor"
+  },
+  "plugins": [
+    {
+      "name": "team-workflow",
+      "source": "./plugins/team-workflow",
+      "description": "The team's change workflow: interview, flow size, and planner, executor and reviewer roles."
+    }
+  ]
+}
